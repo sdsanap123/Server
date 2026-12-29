@@ -14,7 +14,7 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, 
 
 load_dotenv()
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
 from utils.database import (
@@ -259,7 +259,13 @@ def upstox_callback(code: str = Query(...)):
     if not token:
         raise HTTPException(status_code=400, detail="Failed to exchange code for Upstox access token")
     os.environ["UPSTOX_ACCESS_TOKEN"] = token
-    return RedirectResponse(url="pulsedeck://auth?status=ok")
+    return HTMLResponse(
+        content="""<!DOCTYPE html><html><body style="background:#1E0F10;color:#F9DCDC;font-family:sans-serif;text-align:center;padding:48px 20px;">
+        <h2>Upstox Connected</h2>
+        <p>Token saved on server.</p>
+        <a href="pulsedeck://auth?status=ok" style="display:inline-block;margin-top:20px;padding:14px 28px;border-radius:999px;background:#FFB2B7;color:#67001B;text-decoration:none;font-weight:600;">Open PulseDeck</a>
+        </body></html>"""
+    )
 
 
 @app.get("/status", dependencies=[Depends(require_api_key)])
