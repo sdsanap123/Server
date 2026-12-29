@@ -1,0 +1,589 @@
+"""FastAPI backend for the Options Signal Scanner & Backtester (Android / cloud client)."""
+
+import io
+import json
+import os
+import time
+from datetime import datetime, timedelta
+from typing import Optional
+
+import pandas as pd
+import pytz
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+
+load_dotenv()
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse, StreamingResponse
+from pydantic import BaseModel
+
+from utils.database import (
+    get_available_dates,
+    get_db_stats,
+    get_recommendations,
+)
+from utils.upstox_client import (
+    _candles_to_df,
+    _get_session,
+    exchange_code_for_token,
+    fetch_intraday_upstox,
+    get_instrument_key,
+    get_login_url,
+    is_configured,
+)
+from scanner import WORKER_STATUS, is_market_session, run_scan_cycle, start_background_scanner
+
+_OPT_CONTRACTS_CACHE: dict[str, list[dict]] = {}
+_OI_CACHE: dict[str, dict] = {}
+
+
+def _fetch_upstox_oi(symbol: str) -> dict:
+    """Fetch Upstox Option Chain OI summary (PCR, Max Call OI, Max Put OI)."""
+    now = time.time()
+    cached = _OI_CACHE.get(symbol)
+    if cached and (now - cached["ts"]) < 600 and cached["data"]:
+        return cached["data"]
+    ikey = get_instrument_key(symbol)
+    token = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
+    if not ikey or not token:
+        return {}
+    try:
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+        s = _get_session()
+        c_resp = s.get("https://api.upstox.com/v2/option/contract", params={"instrument_key": ikey}, headers=headers, timeout=8)
+        contracts = c_resp.json().get("data", []) if c_resp.status_code == 200 else []
+        expiries = sorted({c.get("expiry") for c in contracts if c.get("expiry")})
+        if not expiries:
+            return {}
+        oc_resp = s.get(
+            "https://api.upstox.com/v2/option/chain",
+            params={"instrument_key": ikey, "expiry_date": expiries[0]},
+            headers=headers,
+            timeout=8,
+        )
+        if oc_resp.status_code != 200:
+            return {}
+        ce_oi, pe_oi = {}, {}
+        for rec in oc_resp.json().get("data", []):
+            strike = rec.get("strike_price")
+            ce = (rec.get("call_options") or {}).get("market_data") or {}
+            pe = (rec.get("put_options") or {}).get("market_data") or {}
+            if ce.get("oi"):
+                ce_oi[strike] = ce_oi.get(strike, 0) + ce["oi"]
+            if pe.get("oi"):
+                pe_oi[strike] = pe_oi.get(strike, 0) + pe["oi"]
+        tot_ce, tot_pe = sum(ce_oi.values()), sum(pe_oi.values())
+        data = {
+            "pcr": round(tot_pe / tot_ce, 2) if tot_ce else None,
+            "max_ce_strike": max(ce_oi, key=ce_oi.get) if ce_oi else None,
+            "max_pe_strike": max(pe_oi, key=pe_oi.get) if pe_oi else None,
+        }
+        if data["pcr"] is not None:
+            _OI_CACHE[symbol] = {"ts": now, "data": data}
+        return data
+    except Exception:
+        return {}
+
+
+def _find_option_contract(symbol: str, signal_date, entry_price: float, direction: str, moneyness: str = "ATM") -> dict:
+    """Pick nearest unexpired CE/PE contract (expiry >= signal_date) at ATM or 1-step ITM."""
+    token = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
+    ikey = get_instrument_key(symbol)
+    if not token or not ikey:
+        return {}
+    try:
+        if ikey not in _OPT_CONTRACTS_CACHE:
+            headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+            r = _get_session().get(
+                "https://api.upstox.com/v2/option/contract",
+                params={"instrument_key": ikey},
+                headers=headers,
+                timeout=8,
+            )
+            _OPT_CONTRACTS_CACHE[ikey] = r.json().get("data", []) if r.status_code == 200 else []
+        contracts = _OPT_CONTRACTS_CACHE[ikey]
+        opt_type = "CE" if direction.upper() == "LONG" else "PE"
+        sig_str = pd.to_datetime(signal_date).strftime("%Y-%m-%d")
+        expiries = sorted({c.get("expiry") for c in contracts if c.get("expiry") and c["expiry"] >= sig_str})
+        if not expiries:
+            return {}
+        expiry = expiries[0]
+        cands = [
+            c for c in contracts
+            if c.get("expiry") == expiry and c.get("instrument_type") == opt_type and c.get("strike_price") is not None
+        ]
+        if not cands:
+            return {}
+        if moneyness.upper() == "ITM":
+            pool = [c for c in cands if (c["strike_price"] <= entry_price if opt_type == "CE" else c["strike_price"] >= entry_price)]
+            chosen = (
+                max(pool, key=lambda c: c["strike_price"]) if (pool and opt_type == "CE")
+                else (min(pool, key=lambda c: c["strike_price"]) if pool else min(cands, key=lambda c: abs(c["strike_price"] - entry_price)))
+            )
+        else:
+            chosen = min(cands, key=lambda c: abs(c["strike_price"] - entry_price))
+        return {
+            "instrument_key": chosen.get("instrument_key"),
+            "trading_symbol": chosen.get("trading_symbol"),
+            "strike": chosen.get("strike_price"),
+            "expiry": expiry,
+        }
+    except Exception:
+        return {}
+
+
+def _fetch_option_ohlc(instrument_key: str, interval: str = "1m", period: str = "10d") -> pd.DataFrame:
+    token = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
+    if not token or not instrument_key:
+        return pd.DataFrame()
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+    api_interval = "30minute" if interval == "30m" else "1minute"
+    days = int(period.replace("d", "")) if period.endswith("d") and period[:-1].isdigit() else 10
+    to_date = datetime.now().strftime("%Y-%m-%d")
+    from_date = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    frames = []
+    session = _get_session()
+    try:
+        r_hist = session.get(
+            f"https://api.upstox.com/v2/historical-candle/{instrument_key}/{api_interval}/{to_date}/{from_date}",
+            headers=headers,
+            timeout=10,
+        )
+        if r_hist.status_code == 200:
+            c = r_hist.json().get("data", {}).get("candles", [])
+            if c:
+                frames.append(_candles_to_df(c))
+        r_intra = session.get(
+            f"https://api.upstox.com/v2/historical-candle/intraday/{instrument_key}/{api_interval}",
+            headers=headers,
+            timeout=10,
+        )
+        if r_intra.status_code == 200:
+            c = r_intra.json().get("data", {}).get("candles", [])
+            if c:
+                frames.append(_candles_to_df(c))
+        if not frames:
+            return pd.DataFrame()
+        df = pd.concat(frames)
+        df = df[~df.index.duplicated(keep="last")].sort_index()
+        rule = {"5m": "5min", "15m": "15min", "1h": "1h", "1d": "1D"}.get(interval)
+        if rule:
+            df = df.resample(rule).agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}).dropna()
+        return df
+    except Exception:
+        return pd.DataFrame()
+
+_IST = pytz.timezone("Asia/Kolkata")
+API_KEY = os.getenv("API_KEY", "").strip()
+
+app = FastAPI(title="Options Signal API", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def _get_ist_now() -> datetime:
+    return datetime.now(_IST)
+
+
+def _is_market_hours() -> bool:
+    now_ist = _get_ist_now()
+    if now_ist.weekday() >= 5:
+        return False
+    open_t = now_ist.replace(hour=8, minute=45, second=0, microsecond=0)
+    close_t = now_ist.replace(hour=15, minute=45, second=0, microsecond=0)
+    return open_t <= now_ist <= close_t
+
+
+def _to_ist_naive(values):
+    dt = pd.to_datetime(values, errors="coerce")
+    if isinstance(dt, pd.DatetimeIndex):
+        return dt.tz_convert("Asia/Kolkata").tz_localize(None) if dt.tz is not None else dt
+    if isinstance(dt, pd.Series):
+        return dt.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None) if dt.dt.tz is not None else dt
+    if pd.notna(dt) and getattr(dt, "tzinfo", None) is not None:
+        return dt.tz_convert("Asia/Kolkata").tz_localize(None)
+    return dt
+
+
+def require_api_key(x_api_key: Optional[str] = Header(default=None)):
+    """Optional API key guard: enforced only when API_KEY env var is set."""
+    if API_KEY and x_api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header")
+
+
+@app.on_event("startup")
+def _startup():
+    if os.getenv("DISABLE_BACKGROUND_SCANNER", "").lower() not in ("1", "true", "yes"):
+        start_background_scanner()
+
+
+@app.get("/health")
+def health():
+    now_ist = _get_ist_now()
+    return {
+        "status": "ok",
+        "time_ist": now_ist.strftime("%Y-%m-%d %H:%M:%S"),
+        "is_market_hours": _is_market_hours(),
+        "is_market_session": is_market_session(now_ist),
+        "upstox_configured": is_configured(),
+    }
+
+
+@app.get("/auth/upstox/login")
+def upstox_login(redirect: bool = Query(default=False)):
+    api_key = os.getenv("UPSTOX_API_KEY", "").strip()
+    redirect_uri = os.getenv("UPSTOX_REDIRECT_URI", "http://localhost:8000/auth/upstox/callback").strip()
+    if not api_key:
+        raise HTTPException(status_code=503, detail="UPSTOX_API_KEY is not configured on server")
+    url = get_login_url(api_key, redirect_uri)
+    if redirect:
+        return RedirectResponse(url=url)
+    return {"login_url": url}
+
+
+@app.get("/auth/upstox/callback")
+def upstox_callback(code: str = Query(...)):
+    api_key = os.getenv("UPSTOX_API_KEY", "").strip()
+    api_secret = os.getenv("UPSTOX_API_SECRET", "").strip()
+    redirect_uri = os.getenv("UPSTOX_REDIRECT_URI", "http://localhost:8000/auth/upstox/callback").strip()
+    if not api_key or not api_secret:
+        raise HTTPException(status_code=503, detail="UPSTOX_API_KEY / UPSTOX_API_SECRET not configured")
+    token = exchange_code_for_token(code, api_key, api_secret, redirect_uri)
+    if not token:
+        raise HTTPException(status_code=400, detail="Failed to exchange code for Upstox access token")
+    os.environ["UPSTOX_ACCESS_TOKEN"] = token
+    return RedirectResponse(url="pulsedeck://auth?status=ok")
+
+
+@app.get("/status", dependencies=[Depends(require_api_key)])
+def scanner_status():
+    return {**WORKER_STATUS, "upstox_configured": is_configured(), "is_market_session": is_market_session()}
+
+
+class ScanRequest(BaseModel):
+    tickers: Optional[list[str]] = None
+    interval: str = "5m"
+    period: str = "5d"
+    min_vol_ratio: float = 1.5
+    save_to_db: bool = True
+    notify_telegram: bool = True
+
+
+@app.post("/scan", dependencies=[Depends(require_api_key)])
+def trigger_scan(req: ScanRequest = ScanRequest()):
+    return run_scan_cycle(
+        tickers=req.tickers,
+        interval=req.interval,
+        period=req.period,
+        min_vol_ratio=req.min_vol_ratio,
+        save_to_db=req.save_to_db,
+        notify_telegram=req.notify_telegram,
+        respect_market_hours_for_tg=True,
+    )
+
+
+@app.get("/recommendations", dependencies=[Depends(require_api_key)])
+def list_recommendations(
+    start_date: Optional[str] = Query(default=None, description="YYYY-MM-DD (inclusive)"),
+    end_date: Optional[str] = Query(default=None, description="YYYY-MM-DD (inclusive)"),
+    symbol: Optional[str] = Query(default=None, description="Substring match"),
+    direction: Optional[str] = Query(default="ALL", description="ALL | LONG | SHORT"),
+    min_ai_score: float = Query(default=0, ge=0, le=100),
+    validity_days: int = Query(default=7, ge=1, le=90),
+):
+    rows = get_recommendations(
+        start_date=start_date,
+        end_date=end_date,
+        symbol=symbol,
+        direction=direction,
+        min_ai_score=min_ai_score,
+        validity_days=validity_days,
+    )
+    return {"count": len(rows), "recommendations": rows}
+
+
+@app.get("/recommendations/export", dependencies=[Depends(require_api_key)])
+def export_recommendations(
+    start_date: Optional[str] = Query(default=None),
+    end_date: Optional[str] = Query(default=None),
+    symbol: Optional[str] = Query(default=None),
+    direction: Optional[str] = Query(default="ALL"),
+    min_ai_score: float = Query(default=0, ge=0, le=100),
+    validity_days: int = Query(default=7, ge=1, le=90),
+):
+    rows = get_recommendations(
+        start_date=start_date,
+        end_date=end_date,
+        symbol=symbol,
+        direction=direction,
+        min_ai_score=min_ai_score,
+        validity_days=validity_days,
+    )
+    buf = io.StringIO()
+    pd.DataFrame(rows).to_csv(buf, index=False)
+    buf.seek(0)
+    filename = f"options_recommendations_{_get_ist_now().strftime('%Y%m%d_%H%M%S')}.csv"
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/recommendations/dates", dependencies=[Depends(require_api_key)])
+def list_dates(validity_days: int = Query(default=7, ge=1, le=90)):
+    return {"dates": get_available_dates(validity_days=validity_days)}
+
+
+@app.get("/recommendations/stats", dependencies=[Depends(require_api_key)])
+def stats(validity_days: int = Query(default=7, ge=1, le=90)):
+    return get_db_stats(validity_days=validity_days)
+
+
+class BacktestSignal(BaseModel):
+    timestamp: str
+    symbol: str
+    direction: str
+    entry: float
+    sl: float
+    target: float = 0.0
+    vol_ratio: Optional[float] = None
+    ai_score: Optional[float] = None
+
+
+class BacktestRequest(BaseModel):
+    signals: list[BacktestSignal]
+    interval: str = "5m"
+    lookahead_days: int = 1
+    check_next_day_10am: bool = True
+    run_options: bool = False
+    opt_moneyness: str = "ATM"
+    fetch_oi: bool = False
+    require_short_oi: bool = False
+
+
+@app.post("/backtest", dependencies=[Depends(require_api_key)])
+def run_backtest(req: BacktestRequest):
+    if not req.signals:
+        raise HTTPException(status_code=400, detail="signals list cannot be empty")
+    if not is_configured():
+        raise HTTPException(status_code=503, detail="Upstox token not configured on server")
+
+    df = pd.DataFrame([s.model_dump() for s in req.signals])
+    df["timestamp"] = _to_ist_naive(df["timestamp"])
+    missing_target = df["target"].isna() | (df["target"] <= 0)
+    if missing_target.any():
+        risk = (df["entry"] - df["sl"]).abs()
+        sign = (df["direction"].str.upper() == "LONG").map({True: 1, False: -1})
+        df.loc[missing_target, "target"] = df.loc[missing_target, "entry"] + (
+            risk[missing_target] * 1.5 * sign[missing_target]
+        )
+
+    days_span = max(10, (datetime.now() - df["timestamp"].min()).days + req.lookahead_days + 2)
+    results = []
+    for _, row in df.iterrows():
+        ts = row["timestamp"]
+        ohlc = fetch_intraday_upstox(row["symbol"], interval=req.interval, period=f"{days_span}d")
+        outcome, exit_price, pnl_pct, r_mult = "NO_DATA", None, 0.0, 0.0
+        sl_ts, end_ts = None, ts + timedelta(days=req.lookahead_days)
+        if ohlc is not None and not ohlc.empty:
+            ohlc.index = _to_ist_naive(ohlc.index)
+            if req.check_next_day_10am and ts.hour >= 14 and (ts.hour > 14 or ts.minute >= 30):
+                end_ts = (ts + timedelta(days=1)).replace(hour=10, minute=0, second=0)
+            bars = ohlc[(ohlc.index >= ts) & (ohlc.index <= end_ts)]
+            if bars.empty:
+                bars = ohlc[ohlc.index >= ts]
+            entry, sl, target = float(row["entry"]), float(row["sl"]), float(row["target"])
+            risk = abs(entry - sl) or (entry * 0.005)
+            if not bars.empty:
+                is_long = str(row["direction"]).upper() == "LONG"
+                sign = 1 if is_long else -1
+                outcome = "OPEN"
+                for bar_ts, bar in bars.iterrows():
+                    hi, lo = float(bar["High"]), float(bar["Low"])
+                    if is_long:
+                        if lo <= sl:
+                            outcome, exit_price, sl_ts = "LOSS", sl, bar_ts
+                            break
+                        if hi >= target:
+                            outcome = "WIN"
+                            break
+                    else:
+                        if hi >= sl:
+                            outcome, exit_price, sl_ts = "LOSS", sl, bar_ts
+                            break
+                        if lo <= target:
+                            outcome = "WIN"
+                            break
+                if outcome != "LOSS":
+                    exit_price = float(bars["High"].max()) if is_long else float(bars["Low"].min())
+                    if outcome == "OPEN":
+                        outcome = "WIN" if sign * (exit_price - entry) > 0 else "LOSS"
+                pnl_pct = round(sign * (exit_price - entry) / entry * 100, 2)
+                r_mult = round(sign * (exit_price - entry) / risk, 2)
+
+        rec = {
+            "timestamp": str(ts),
+            "symbol": row["symbol"],
+            "direction": row["direction"],
+            "entry": float(row["entry"]),
+            "sl": float(row["sl"]),
+            "target": float(row["target"]),
+            "outcome": outcome,
+            "exit_price": exit_price,
+            "pnl_pct": pnl_pct,
+            "r_mult": r_mult,
+        }
+        if req.run_options:
+            opt_sym = opt_strike = opt_expiry = opt_entry = opt_target = opt_exit = opt_pnl_pct = opt_target_hit = opt_entry_time = opt_duration = None
+            if outcome != "NO_DATA":
+                c = _find_option_contract(row["symbol"], ts, float(row["entry"]), str(row["direction"]), req.opt_moneyness)
+                if c.get("instrument_key"):
+                    opt_sym, opt_strike, opt_expiry = c["trading_symbol"], c["strike"], c["expiry"]
+                    opt_df = _fetch_option_ohlc(c["instrument_key"], interval="1m", period=f"{days_span}d")
+                    if not opt_df.empty:
+                        opt_df.index = _to_ist_naive(opt_df.index)
+                        ob = opt_df[(opt_df.index > ts) & (opt_df.index <= end_ts)]
+                        if not ob.empty:
+                            opt_entry_time = ob.index[0].strftime("%Y-%m-%d %H:%M")
+                            opt_entry = float(ob.iloc[0]["Open"]) or float(ob.iloc[0]["Close"])
+                            if opt_entry > 0:
+                                opt_target = round(opt_entry * 1.08, 2)
+                                after_entry = ob.iloc[1:] if len(ob) > 1 else ob
+                                opt_max_high = float(after_entry["High"].max())
+                                opt_target_hit = opt_max_high >= opt_target
+                                if opt_target_hit:
+                                    hit_bars = after_entry[after_entry["High"] >= opt_target]
+                                    opt_exit_ts = hit_bars.index[0] if not hit_bars.empty else after_entry.index[-1]
+                                    opt_exit = float(after_entry.loc[opt_exit_ts, "High"])
+                                elif outcome == "LOSS" and sl_ts is not None:
+                                    at_sl = after_entry[after_entry.index >= sl_ts]
+                                    opt_exit = float(at_sl.iloc[0]["Close"]) if not at_sl.empty else float(after_entry.iloc[-1]["Close"])
+                                    opt_exit_ts = at_sl.index[0] if not at_sl.empty else after_entry.index[-1]
+                                else:
+                                    opt_exit = opt_max_high
+                                    opt_exit_ts = after_entry.index[-1]
+                                opt_pnl_pct = round((opt_exit - opt_entry) / opt_entry * 100, 2)
+                                mins = max(0, int((opt_exit_ts - ob.index[0]).total_seconds() // 60))
+                                d_cnt, rem = divmod(mins, 1440)
+                                h_cnt, m_cnt = divmod(rem, 60)
+                                parts = []
+                                if d_cnt:
+                                    parts.append(f"{d_cnt}d")
+                                if h_cnt:
+                                    parts.append(f"{h_cnt}h")
+                                parts.append(f"{m_cnt}m")
+                                opt_duration = " ".join(parts)
+            rec.update({
+                "opt_symbol": opt_sym,
+                "opt_strike": opt_strike,
+                "opt_expiry": opt_expiry,
+                "opt_entry": opt_entry,
+                "opt_target": opt_target,
+                "opt_exit": opt_exit,
+                "opt_pnl_pct": opt_pnl_pct,
+                "opt_target_hit": opt_target_hit,
+                "opt_entry_time": opt_entry_time,
+                "opt_duration": opt_duration,
+            })
+        results.append(rec)
+
+    if req.fetch_oi or req.require_short_oi:
+        oi_map = {sym: _fetch_upstox_oi(sym) for sym in {r["symbol"] for r in results}}
+        for r in results:
+            oi = oi_map.get(r["symbol"], {})
+            r["pcr"] = oi.get("pcr")
+            r["max_ce_oi"] = oi.get("max_ce_strike")
+            r["max_pe_oi"] = oi.get("max_pe_strike")
+        if req.require_short_oi:
+            results = [
+                r for r in results
+                if str(r["direction"]).upper() != "SHORT" or (r.get("pcr") is not None and r["pcr"] <= 1.0)
+            ]
+
+    valid = [r for r in results if r["outcome"] in ("WIN", "LOSS", "OPEN")]
+    wins = sum(1 for r in valid if r["outcome"] == "WIN")
+    losses = sum(1 for r in valid if r["outcome"] == "LOSS")
+    summary = {
+        "total_signals": len(results),
+        "trades_evaluated": len(valid),
+        "wins": wins,
+        "losses": losses,
+        "win_rate": round(wins / (wins + losses) * 100, 1) if (wins + losses) else 0.0,
+        "total_r": round(sum(r["r_mult"] for r in valid), 2),
+        "avg_pnl_pct": round(sum(r["pnl_pct"] for r in valid) / len(valid), 2) if valid else 0.0,
+    }
+    if req.run_options:
+        opt_valid = [r for r in results if r.get("opt_pnl_pct") is not None]
+        summary["options_evaluated"] = len(opt_valid)
+        summary["avg_opt_pnl_pct"] = round(sum(r["opt_pnl_pct"] for r in opt_valid) / len(opt_valid), 2) if opt_valid else 0.0
+        summary["opt_wins"] = sum(1 for r in opt_valid if r["opt_pnl_pct"] >= 8)
+        summary["opt_losses"] = sum(1 for r in opt_valid if r["opt_pnl_pct"] < 8)
+    return {"summary": summary, "results": results}
+
+
+@app.post("/backtest/upload", dependencies=[Depends(require_api_key)])
+async def upload_backtest(
+    file: UploadFile = File(...),
+    interval: str = Form(default="5m"),
+    lookahead_days: int = Form(default=1),
+    check_next_day_10am: bool = Form(default=True),
+    run_options: bool = Form(default=False),
+    opt_moneyness: str = Form(default="ATM"),
+    fetch_oi: bool = Form(default=False),
+    require_short_oi: bool = Form(default=False),
+):
+    raw = await file.read()
+    name = (file.filename or "").lower()
+    if name.endswith(".json"):
+        data = json.loads(raw.decode("utf-8"))
+        items = data.get("messages", data) if isinstance(data, dict) else data
+        df = pd.DataFrame(items)
+    elif name.endswith(".csv"):
+        df = pd.read_csv(io.BytesIO(raw))
+    else:
+        raise HTTPException(status_code=400, detail="Only .csv and .json files are supported")
+
+    if "symbol" not in df.columns or "direction" not in df.columns:
+        raise HTTPException(status_code=400, detail="File must contain 'symbol' and 'direction' columns")
+
+    ts_col = next((c for c in ("timestamp", "timestamp_ist", "date", "created_at") if c in df.columns), None)
+    entry_col = next((c for c in ("entry", "current_price") if c in df.columns), None)
+    sl_col = next((c for c in ("sl", "stop_loss") if c in df.columns), None)
+    vol_col = next((c for c in ("vol_ratio", "volume_ratio") if c in df.columns), None)
+
+    signals = []
+    for _, r in df.iterrows():
+        entry = pd.to_numeric(r.get(entry_col), errors="coerce") if entry_col else 0.0
+        sl = pd.to_numeric(r.get(sl_col), errors="coerce") if sl_col else 0.0
+        if pd.isna(entry) or pd.isna(sl):
+            continue
+        tgt = pd.to_numeric(r.get("target"), errors="coerce") if "target" in df.columns else 0.0
+        vr = pd.to_numeric(r.get(vol_col), errors="coerce") if vol_col else None
+        ai = pd.to_numeric(r.get("ai_score"), errors="coerce") if "ai_score" in df.columns else None
+        signals.append(BacktestSignal(
+            timestamp=str(r.get(ts_col, "")) if ts_col else "",
+            symbol=str(r["symbol"]),
+            direction=str(r["direction"]),
+            entry=float(entry),
+            sl=float(sl),
+            target=0.0 if pd.isna(tgt) else float(tgt),
+            vol_ratio=None if pd.isna(vr) else float(vr),
+            ai_score=None if pd.isna(ai) else float(ai),
+        ))
+
+    return run_backtest(BacktestRequest(
+        signals=signals,
+        interval=interval,
+        lookahead_days=lookahead_days,
+        check_next_day_10am=check_next_day_10am,
+        run_options=run_options,
+        opt_moneyness=opt_moneyness,
+        fetch_oi=fetch_oi,
+        require_short_oi=require_short_oi,
+    ))

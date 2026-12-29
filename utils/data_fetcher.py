@@ -1,0 +1,549 @@
+import yfinance as yf
+import pandas as pd
+import numpy as np
+import logging
+import requests
+from typing import Dict, Optional, List, Tuple
+from utils.indicators import (
+    calculate_ema,
+    calculate_vwap,
+    calculate_vwap_slope_norm,
+    calculate_rvol_tod,
+    calculate_supertrend,
+    calculate_atr,
+    add_compression_signals,
+)
+from utils import upstox_client
+
+logger = logging.getLogger(__name__)
+ENABLE_YFINANCE_FALLBACK = False  # ponytail: flip to True to re-enable yfinance price fallback
+
+UPSTOX_INDEX_KEYS = {
+    "^NSEI": "NSE_INDEX|Nifty 50",
+    "^BSESN": "BSE_INDEX|SENSEX",
+}
+
+def fetch_intraday_data(symbol: str, interval: str = "5m", period: str = "5d") -> Optional[pd.DataFrame]:
+    """
+    Fetch historical intraday data for a given symbol.
+    Uses Upstox API v2 when UPSTOX_ACCESS_TOKEN is set, with yfinance fallback.
+    """
+    if upstox_client.is_configured():
+        df_upstox = upstox_client.fetch_intraday_upstox(symbol, interval=interval, period=period)
+        if df_upstox is not None and not df_upstox.empty:
+            return df_upstox
+
+    if not ENABLE_YFINANCE_FALLBACK:
+        return None
+
+    ticker_symbol = symbol
+    if not ticker_symbol.endswith('.NS') and '.' not in ticker_symbol:
+        ticker_symbol += '.NS'
+
+    try:
+        ticker = yf.Ticker(ticker_symbol)
+        df = ticker.history(period=period, interval=interval)
+
+        if df.empty:
+            logger.error(f"Empty dataframe returned for {ticker_symbol}. It may be delisted, have no data for the requested period, or yfinance is rate-limited.")
+            return None
+            
+        if len(df) < 30:
+            logger.warning(f"Insufficient data returned for {ticker_symbol} (Rows: {len(df)}). Needed at least 30 for indicators.")
+            return None
+
+        # Clean columns if multi-level index is returned
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+
+        # Convert index to Asia/Kolkata timezone
+        if df.index.tz is None:
+            df.index = df.index.tz_localize('UTC').tz_convert('Asia/Kolkata')
+        else:
+            df.index = df.index.tz_convert('Asia/Kolkata')
+
+        # Filter out Saturday and Sunday
+        df = df[df.index.dayofweek < 5]
+
+        # Filter for market hours (09:15 to 15:30)
+        start_time = pd.Timestamp("09:15").time()
+        end_time = pd.Timestamp("15:30").time()
+        df = df[(df.index.time >= start_time) & (df.index.time <= end_time)]
+
+        if len(df) < 30:
+            logger.warning(f"Insufficient data returned for {ticker_symbol} (Rows: {len(df)}). Needed at least 30 for indicators.")
+            return None
+
+        return df
+
+    except Exception as e:
+        logger.error(f"Exception encountered while fetching data for {ticker_symbol}: {e}", exc_info=True)
+        return None
+
+
+def fetch_batch_intraday_data(tickers: List[str], interval: str = "5m", period: str = "5d") -> Tuple[Dict[str, pd.DataFrame], Optional[str]]:
+    """
+    Fetch historical intraday data for a batch of tickers using yf.download.
+    Returns a tuple of (dictionary mapping ticker symbol to DataFrame, error_message).
+    """
+    if not tickers:
+        return {}, "No tickers specified."
+
+    if upstox_client.is_configured():
+        results = upstox_client.fetch_batch_upstox(tickers, interval=interval, period=period)
+        if results:
+            return results, None
+
+    if not ENABLE_YFINANCE_FALLBACK:
+        return {}, "Upstox returned no data and yfinance fallback is disabled."
+
+    # Standardize tickers to have .NS suffix if needed
+    standardized_tickers = []
+    ticker_map = {}  # Maps standardized back to original input symbol
+    for t in tickers:
+        std_t = t
+        if not std_t.startswith('^') and not std_t.endswith('.NS') and '.' not in std_t:
+            std_t += '.NS'
+        standardized_tickers.append(std_t)
+        ticker_map[std_t] = t
+
+    try:
+        logger.info(f"Downloading batch intraday data for {len(standardized_tickers)} tickers...")
+        # Use yf.download to get all tickers in one request
+        combined_df = yf.download(
+            tickers=standardized_tickers,
+            period=period,
+            interval=interval,
+            group_by='ticker',
+            threads=True,
+            progress=False
+        )
+
+        result_dfs = {}
+
+        if combined_df.empty:
+            logger.error("Empty batch dataframe returned from yf.download. Checking connectivity...")
+            # Try to hit a basic Yahoo Finance endpoint to diagnose the exact issue
+            try:
+                test_url = "https://query2.finance.yahoo.com/v8/finance/chart/RELIANCE.NS?period1=1&period2=2&interval=1d"
+                headers = {"User-Agent": "Mozilla/5.0"}
+                r = requests.get(test_url, headers=headers, timeout=5)
+                if r.status_code == 429:
+                    return {}, "Rate Limited (HTTP 429) by Yahoo Finance. Please wait before scanning again."
+                elif r.status_code == 403:
+                    return {}, "IP Blocked/Forbidden (HTTP 403) by Yahoo Finance."
+                elif r.status_code != 200:
+                    return {}, f"Yahoo Finance API returned HTTP error: {r.status_code}."
+            except Exception as net_err:
+                return {}, f"Network Connectivity Issue: Could not reach Yahoo Finance ({str(net_err)})"
+            return {}, "Yahoo Finance returned no data (Possible tickers error or closed market)."
+
+        is_multi = isinstance(combined_df.columns, pd.MultiIndex)
+
+        # Process each ticker's data
+        for std_t in standardized_tickers:
+            if is_multi:
+                if std_t not in combined_df.columns.levels[0]:
+                    logger.warning(f"No data returned for ticker {std_t} in batch download.")
+                    continue
+                df = combined_df[std_t].dropna(how='all')
+            else:
+                # Fallback if single ticker download returned flat columns
+                df = combined_df.dropna(how='all')
+
+            if df.empty:
+                continue
+
+            # Convert index to Asia/Kolkata timezone
+            if df.index.tz is None:
+                df.index = df.index.tz_localize('UTC').tz_convert('Asia/Kolkata')
+            else:
+                df.index = df.index.tz_convert('Asia/Kolkata')
+
+            # Filter out Saturday and Sunday
+            df = df[df.index.dayofweek < 5]
+
+            # Filter for market hours (09:15 to 15:30)
+            start_time = pd.Timestamp("09:15").time()
+            end_time = pd.Timestamp("15:30").time()
+            df = df[(df.index.time >= start_time) & (df.index.time <= end_time)]
+
+            if len(df) < 30:
+                logger.warning(f"Insufficient data returned for {std_t} in batch (Rows: {len(df)}). Needed at least 30.")
+                continue
+
+            orig_t = ticker_map[std_t]
+            result_dfs[orig_t] = df
+
+        logger.info(f"Successfully processed {len(result_dfs)} out of {len(tickers)} tickers in batch download.")
+
+        if not result_dfs:
+            return {}, "No tickers had sufficient data (Need at least 30 candles within market hours)."
+
+        return result_dfs, None
+
+    except Exception as e:
+        error_str = str(e)
+        logger.error(f"Exception during batch fetch: {error_str}", exc_info=True)
+
+        # Check for common network error signatures
+        if any(term in error_str for term in ["Connection", "Max retries", "NameResolutionError", "getaddrinfo"]):
+            return {}, "Network Connectivity Issue: Could not connect to Yahoo Finance. Check your internet connection."
+        elif "429" in error_str:
+            return {}, "Rate Limited (HTTP 429) by Yahoo Finance. Please wait before scanning again."
+        elif "403" in error_str:
+            return {}, "IP Blocked/Forbidden (HTTP 403) by Yahoo Finance."
+        else:
+            return {}, f"Download Failed: {error_str}"
+
+
+def analyze_ticker(
+    symbol: str, 
+    interval: str = "5m", 
+    period: str = "5d", 
+    st_lookback: int = 0, 
+    ignore_volume: bool = False, 
+    pre_fetched_df: Optional[pd.DataFrame] = None,
+    st_period: int = 10,
+    st_multiplier: float = 1.2,
+    min_vol_ratio: float = 1.5,
+    min_risk_pct: float = 0.0015,
+    min_bar_completion: float = 0.5,
+) -> Optional[Dict]:
+    """
+    Anticipation + Early Trigger Evaluation Engine:
+    1. Background Trend State: Supertrend (10, 1.2) direction (1 for Long, -1 for Short).
+    2. Proximity to Value: Price above VWAP (Long) or below VWAP (Short) and within 0.1% distance of VWAP or 9 EMA.
+    3. Micro-Breakout: Live Close > prev candle High (Long) or Live Close < prev candle Low (Short).
+    4. Time-Weighted Projected Volume on Live Candle: Projected Vol > 1.5x Volume SMA 20.
+    """
+    if pre_fetched_df is not None:
+        df = pre_fetched_df.copy()
+    else:
+        df = fetch_intraday_data(symbol, interval=interval, period=period)
+
+    if df is None or len(df) < 25:
+        return None
+        
+    try:
+        # Calculate Indicators
+        df['EMA_9'] = calculate_ema(df, period=9)
+        df['VWAP'] = calculate_vwap(df)
+        df['ATR_14'] = calculate_atr(df, period=14)
+        df['vwap_slope_norm'] = calculate_vwap_slope_norm(df, shift=3)
+        df['VWAP_Slope'] = df['VWAP'] - df['VWAP'].shift(3)
+        df = add_compression_signals(df)
+        
+        st_df = calculate_supertrend(df, period=st_period, multiplier=st_multiplier)
+        df = pd.concat([df, st_df], axis=1)
+        
+        # Volume SMA 20
+        df['Vol_SMA20'] = df['Volume'].rolling(window=20).mean()
+        
+        # Determine timeframe interval in seconds for time-weighted live volume projection
+        tf_minutes = int(interval.replace('m', '')) if 'm' in interval else 5
+        tf_seconds = tf_minutes * 60.0
+
+        # Regime + Setup evaluated on closed candle (-2); Trigger evaluated on live candle (-1)
+        if len(df) >= 2:
+            setup_row = df.iloc[-2]
+            live_row = df.iloc[-1]
+
+            s_close = float(setup_row['Close'])
+            s_high = float(setup_row['High'])
+            s_low = float(setup_row['Low'])
+            s_vwap = float(setup_row['VWAP'])
+            s_ema9 = float(setup_row['EMA_9'])
+            s_atr = float(setup_row['ATR_14']) if pd.notna(setup_row['ATR_14']) else s_close * 0.002
+            s_vwap_slope = float(setup_row['VWAP_Slope']) if pd.notna(setup_row['VWAP_Slope']) else 0.0
+            s_st_dir = int(setup_row['ST_Direction'])
+            s_vwap_slope_norm = float(setup_row['vwap_slope_norm']) if pd.notna(setup_row['vwap_slope_norm']) else 0.0
+            s_compressed = bool(setup_row.get('inside_bar', False) or setup_row.get('NR7', False))
+
+            # 1. Regime filter (ATR-normalized VWAP slope for cross-price consistency)
+            bullish_regime = (s_st_dir == 1) and (s_vwap_slope_norm > 0.0)
+            bearish_regime = (s_st_dir == -1) and (s_vwap_slope_norm < 0.0)
+
+            if st_lookback > 0:
+                start_idx = max(0, len(df) - 2 - st_lookback)
+                end_idx = len(df) - 1
+                trigger_window = df.iloc[start_idx:end_idx]
+                bullish_regime = bullish_regime and trigger_window['ST_Buy_Trigger'].any()
+                bearish_regime = bearish_regime and trigger_window['ST_Sell_Trigger'].any()
+
+            # 2. Setup (closed candle): ATR-based pullback to value OR compression, and not extended
+            near_value_long = min(abs(s_low - s_vwap), abs(s_low - s_ema9)) <= 0.3 * s_atr
+            near_value_short = min(abs(s_high - s_vwap), abs(s_high - s_ema9)) <= 0.3 * s_atr
+
+            not_extended_long = (s_close - s_vwap) < 1.5 * s_atr
+            not_extended_short = (s_vwap - s_close) < 1.5 * s_atr
+
+            long_armed = bullish_regime and (near_value_long or s_compressed) and not_extended_long
+            short_armed = bearish_regime and (near_value_short or s_compressed) and not_extended_short
+
+            # 3. Trigger (live candle): break of setup_high/low + buffer with bar-completion guard
+            live_close = float(live_row['Close'])
+            live_high = float(live_row['High'])
+            live_low = float(live_row['Low'])
+            live_volume = float(live_row['Volume'])
+            vol_sma = float(live_row['Vol_SMA20']) if 'Vol_SMA20' in live_row and live_row['Vol_SMA20'] > 0 else 0
+            tod_base, used_tod = calculate_rvol_tod(df, min_samples=3)
+
+            elapsed_sec = tf_seconds
+            if tod_base > 0:
+                try:
+                    candle_ts = df.index[-1]
+                    now_ts = pd.Timestamp.now(tz=candle_ts.tz) if candle_ts.tz is not None else pd.Timestamp.now()
+                    elapsed_sec = max(10.0, min(tf_seconds, (now_ts - candle_ts).total_seconds()))
+                    effective_vol_ratio = ((live_volume / elapsed_sec) * tf_seconds) / tod_base
+                except Exception:
+                    effective_vol_ratio = live_volume / tod_base
+            else:
+                effective_vol_ratio = 0.0
+
+            bar_complete_ok = elapsed_sec >= (min_bar_completion * tf_seconds)
+            vol_condition = ignore_volume or (effective_vol_ratio > min_vol_ratio)
+
+            entry_long = s_high + 0.05 * s_atr
+            entry_short = s_low - 0.05 * s_atr
+            setup_bar_ts = df.index[-2].isoformat() if hasattr(df.index[-2], 'isoformat') else str(df.index[-2])
+            live_bar_ts = df.index[-1].isoformat() if hasattr(df.index[-1], 'isoformat') else str(df.index[-1])
+            setup_tag = "Compression" if s_compressed else "Pullback"
+
+            long_triggered = long_armed and bar_complete_ok and (live_high >= entry_long) and (live_close >= entry_long) and vol_condition
+            short_triggered = short_armed and bar_complete_ok and (live_low <= entry_short) and (live_close <= entry_short) and vol_condition
+
+            if long_triggered or short_triggered:
+                direction = "LONG" if long_triggered else "SHORT"
+                entry_price = entry_long if direction == "LONG" else entry_short
+
+                if direction == "LONG":
+                    sl_raw = s_low - 0.1 * s_atr
+                    risk = max(abs(entry_price - sl_raw), entry_price * min_risk_pct)
+                    stop_loss = entry_price - risk
+                    target_1_5 = entry_price + (1.5 * risk)
+                    target_2_0 = entry_price + (2.0 * risk)
+                    sl_source = "Setup Low - 0.1*ATR"
+                else:
+                    sl_raw = s_high + 0.1 * s_atr
+                    risk = max(abs(sl_raw - entry_price), entry_price * min_risk_pct)
+                    stop_loss = entry_price + risk
+                    target_1_5 = entry_price - (1.5 * risk)
+                    target_2_0 = entry_price - (2.0 * risk)
+                    sl_source = "Setup High + 0.1*ATR"
+
+                risk_pct = (risk / entry_price) if entry_price else 0.0
+                return {
+                    'symbol': symbol,
+                    'timestamp': df.index[-1].strftime('%H:%M:%S') if hasattr(df.index[-1], 'strftime') else str(df.index[-1]),
+                    'bar_ts': live_bar_ts,
+                    'setup_bar_ts': setup_bar_ts,
+                    'direction': direction,
+                    'regime': s_st_dir,
+                    'armed': True,
+                    'setup_type': setup_tag,
+                    'current_price': live_close,
+                    'entry_stop': entry_price,
+                    'entry_ref': entry_price,
+                    'sl_ref': sl_raw,
+                    'vwap': float(live_row['VWAP']),
+                    'vwap_slope_norm': s_vwap_slope_norm,
+                    'ema_9': float(live_row['EMA_9']),
+                    'supertrend': float(live_row['ST_Line']),
+                    'volume': live_volume,
+                    'vol_sma20': vol_sma,
+                    'volume_ratio': effective_vol_ratio,
+                    'rvol_tod': effective_vol_ratio,
+                    'used_tod_bucket': used_tod,
+                    'stop_loss': stop_loss,
+                    'sl_source': sl_source,
+                    'target_1_5': target_1_5,
+                    'target_2_0': target_2_0,
+                    'risk': risk,
+                    'risk_pct': risk_pct,
+                    'df': df.tail(50),
+                    'candle_type': f'Trigger ({setup_tag})',
+                    'setup_triggered': True
+                }
+                
+        # If no setup triggered, return default metrics from the latest candle (offset -1)
+        row = df.iloc[-1]
+        close = float(row['Close'])
+        volume = float(row['Volume'])
+        vol_sma = float(row['Vol_SMA20']) if 'Vol_SMA20' in row and row['Vol_SMA20'] > 0 else 0
+        vwap = float(row['VWAP']) if 'VWAP' in row else close
+        ema_9 = float(row['EMA_9']) if 'EMA_9' in row else close
+        st_line = float(row['ST_Line']) if 'ST_Line' in row else close
+        
+        return {
+            'symbol': symbol,
+            'timestamp': df.index[-1].strftime('%H:%M:%S') if hasattr(df.index[-1], 'strftime') else str(df.index[-1]),
+            'direction': 'N/A',
+            'current_price': close,
+            'vwap': vwap,
+            'ema_9': ema_9,
+            'supertrend': st_line,
+            'volume': volume,
+            'vol_sma20': vol_sma,
+            'volume_ratio': volume / vol_sma if vol_sma > 0 else 0,
+            'stop_loss': close,
+            'sl_source': 'N/A',
+            'target_1_5': close,
+            'target_2_0': close,
+            'risk': 0.0,
+            'df': df.tail(50),
+            'candle_type': 'Live/Incomplete',
+            'setup_triggered': False
+        }
+        
+    except Exception as e:
+        logger.error(f"Error analyzing {symbol}: {str(e)}")
+        return None
+
+
+def analyze_orb_vwap_index(
+    symbol: str,
+    interval: str = "5m",
+    period: str = "5d",
+    pre_fetched_df: Optional[pd.DataFrame] = None,
+) -> Optional[Dict]:
+    """
+    VWAP + Opening Range Breakout (ORB) 5-min strategy for NIFTY (^NSEI) & SENSEX (^BSESN) ATM options:
+    - Marks Previous Day High/Low (PDH/PDL) and First 15-min High/Low (9:15-9:30 AM ORB).
+    - Enters ATM options only when price breaks and retests one of these levels in alignment with 5-min VWAP.
+    """
+    df = pre_fetched_df.copy() if pre_fetched_df is not None else fetch_intraday_data(symbol, interval=interval, period=period)
+    if df is None or len(df) < 10:
+        return None
+
+    try:
+        df = df.copy()
+        if df.index.tz is not None:
+            df.index = df.index.tz_convert('Asia/Kolkata')
+        else:
+            df.index = df.index.tz_localize('Asia/Kolkata')
+
+        df['EMA_9'] = calculate_ema(df, period=9)
+        vwap_proxy = False
+        if df['Volume'].sum() > 0:
+            df['VWAP'] = calculate_vwap(df)
+        else:
+            # Index tickers on yfinance often report 0 volume; use intraday cumulative typical price mean
+            vwap_proxy = True
+            tp = (df['High'] + df['Low'] + df['Close']) / 3.0
+            df['VWAP'] = tp.groupby(df.index.date).expanding().mean().reset_index(level=0, drop=True)
+
+        st_df = calculate_supertrend(df, period=10, multiplier=1.2)
+        df = pd.concat([df, st_df], axis=1)
+        df['Vol_SMA20'] = df['Volume'].rolling(window=20).mean()
+
+        dates = sorted(set(df.index.date))
+        if len(dates) < 2:
+            return None
+
+        today_date = dates[-1]
+        prev_date = dates[-2]
+
+        prev_df = df[df.index.date == prev_date]
+        today_df = df[df.index.date == today_date]
+        if prev_df.empty or today_df.empty:
+            return None
+
+        pdh = float(prev_df['High'].max())
+        pdl = float(prev_df['Low'].min())
+
+        orb_df = today_df[(today_df.index.hour == 9) & (today_df.index.minute >= 15) & (today_df.index.minute < 30)]
+        orb_high = float(orb_df['High'].max()) if not orb_df.empty else float(today_df.iloc[0]['High'])
+        orb_low = float(orb_df['Low'].min()) if not orb_df.empty else float(today_df.iloc[0]['Low'])
+
+        post_orb = today_df[(today_df.index.hour > 9) | ((today_df.index.hour == 9) & (today_df.index.minute >= 30))]
+
+        row = today_df.iloc[-1]
+        close = float(row['Close'])
+        vwap = float(row['VWAP']) if not pd.isna(row['VWAP']) else close
+        ema_9 = float(row['EMA_9']) if not pd.isna(row['EMA_9']) else close
+        st_line = float(row['ST_Line']) if 'ST_Line' in row and not pd.isna(row['ST_Line']) else close
+        volume = float(row['Volume'])
+        vol_sma = float(row['Vol_SMA20']) if 'Vol_SMA20' in row and not pd.isna(row['Vol_SMA20']) and row['Vol_SMA20'] > 0 else 0.0
+
+        step = 50 if "NSEI" in symbol.upper() else 100
+        atm_strike = int(round(close / step) * step)
+        index_name = "NIFTY" if "NSEI" in symbol.upper() else "SENSEX"
+
+        direction = 'N/A'
+        setup_triggered = False
+        retested_level = None
+        sl_source = 'N/A'
+        stop_loss = close
+
+        if len(post_orb) >= 2:
+            prior = post_orb.iloc[:-1]
+            # Check LONG (above VWAP, break & retest of PDH or ORB High)
+            if close > vwap:
+                for lvl_name, lvl_val in [("PDH", pdh), ("ORB High", orb_high)]:
+                    broke = (prior['Close'] > lvl_val).any()
+                    retested = float(row['Low']) <= lvl_val * 1.0015 and close > lvl_val
+                    if broke and retested:
+                        direction = 'LONG'
+                        setup_triggered = True
+                        retested_level = lvl_name
+                        stop_loss = min(float(row['Low']), lvl_val * 0.999)
+                        sl_source = f"{lvl_name} Retest ({lvl_val:.2f})"
+                        break
+
+            # Check SHORT (below VWAP, break & retest of PDL or ORB Low)
+            if not setup_triggered and close < vwap:
+                for lvl_name, lvl_val in [("PDL", pdl), ("ORB Low", orb_low)]:
+                    broke = (prior['Close'] < lvl_val).any()
+                    retested = float(row['High']) >= lvl_val * 0.9985 and close < lvl_val
+                    if broke and retested:
+                        direction = 'SHORT'
+                        setup_triggered = True
+                        retested_level = lvl_name
+                        stop_loss = max(float(row['High']), lvl_val * 1.001)
+                        sl_source = f"{lvl_name} Retest ({lvl_val:.2f})"
+                        break
+
+        risk = abs(close - stop_loss) if setup_triggered else 0.0
+        if risk == 0 and setup_triggered:
+            risk = close * 0.002
+            stop_loss = close - risk if direction == 'LONG' else close + risk
+
+        target_1_5 = (close + 1.5 * risk) if direction == 'LONG' else (close - 1.5 * risk) if direction == 'SHORT' else close
+        target_2_0 = (close + 2.0 * risk) if direction == 'LONG' else (close - 2.0 * risk) if direction == 'SHORT' else close
+        opt_type = "CE" if direction == 'LONG' else "PE" if direction == 'SHORT' else "ATM"
+        atm_option = f"{index_name} {atm_strike} {opt_type}"
+
+        return {
+            'symbol': symbol,
+            'index_name': index_name,
+            'upstox_key': UPSTOX_INDEX_KEYS.get(symbol.upper()),
+            'vwap_proxy': vwap_proxy,
+            'timestamp': df.index[-1].strftime('%H:%M:%S') if hasattr(df.index[-1], 'strftime') else str(df.index[-1]),
+            'direction': direction,
+            'current_price': close,
+            'vwap': vwap,
+            'ema_9': ema_9,
+            'supertrend': st_line,
+            'volume': volume,
+            'vol_sma20': vol_sma,
+            'volume_ratio': volume / vol_sma if vol_sma > 0 else 0.0,
+            'stop_loss': stop_loss,
+            'sl_source': sl_source,
+            'target_1_5': target_1_5,
+            'target_2_0': target_2_0,
+            'risk': risk,
+            'df': df.tail(50),
+            'candle_type': '5m ORB+VWAP',
+            'setup_triggered': setup_triggered,
+            'strategy': 'VWAP + ORB (5m)',
+            'pdh': pdh,
+            'pdl': pdl,
+            'orb_high': orb_high,
+            'orb_low': orb_low,
+            'atm_option': atm_option,
+            'retested_level': retested_level,
+        }
+    except Exception as e:
+        logger.error(f"Error in ORB+VWAP analysis for {symbol}: {str(e)}")
+        return None
