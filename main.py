@@ -278,7 +278,7 @@ class ScanRequest(BaseModel):
 
 @app.post("/scan", dependencies=[Depends(require_api_key)])
 def trigger_scan(req: ScanRequest = ScanRequest()):
-    return run_scan_cycle(
+    res = run_scan_cycle(
         tickers=req.tickers,
         interval=req.interval,
         period=req.period,
@@ -287,6 +287,7 @@ def trigger_scan(req: ScanRequest = ScanRequest()):
         notify_telegram=req.notify_telegram,
         respect_market_hours_for_tg=True,
     )
+    return json.loads(json.dumps(res, default=lambda o: o.item() if hasattr(o, "item") else str(o)))
 
 
 @app.get("/recommendations", dependencies=[Depends(require_api_key)])
