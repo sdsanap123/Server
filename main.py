@@ -32,7 +32,7 @@ from utils.upstox_client import (
     is_configured,
 )
 from scanner import WORKER_STATUS, is_market_session, run_scan_cycle, start_background_scanner
-from utils.state_store import init_state_db
+from utils.state_store import init_state_store
 
 _OPT_CONTRACTS_CACHE: dict[str, list[dict]] = {}
 _OI_CACHE: dict[str, dict] = {}
@@ -219,7 +219,7 @@ def require_api_key(x_api_key: Optional[str] = Header(default=None)):
 
 @app.on_event("startup")
 def _startup():
-    init_state_db()
+    init_state_store()
     if os.getenv("DISABLE_BACKGROUND_SCANNER", "").lower() not in ("1", "true", "yes"):
         start_background_scanner()
 
