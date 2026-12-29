@@ -134,6 +134,16 @@ def run_scan_cycle(
     if err_msg or scanned == 0:
         WORKER_STATUS["last_error"] = err_msg or "No data returned (scanned=0)"
         log_cycle_funnel(scanned=scanned, errors=1)
+        tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        tg_chat = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+        if notify_telegram and tg_token and tg_chat:
+            if not respect_market_hours_for_tg or is_market_session():
+                src_label = tg_header.split(":")[0].strip() if ":" in tg_header else tg_header.strip()
+                send_telegram_notification(
+                    tg_token,
+                    tg_chat,
+                    f"⚠️ <b>{src_label} — OPS ALERT:</b> Scanner aborted cycle ({WORKER_STATUS['last_error']}).",
+                )
         return {"scanned": scanned, "signals": [], "error": WORKER_STATUS["last_error"]}
 
     regime_pass = 0
@@ -258,16 +268,7 @@ def start_background_scanner():
                 if not is_market_session():
                     time.sleep(60)
                     continue
-                res = run_scan_cycle(save_to_db=True, notify_telegram=True, respect_market_hours_for_tg=True)
-                if res.get("error"):
-                    tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-                    tg_chat = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-                    if tg_token and tg_chat:
-                        send_telegram_notification(
-                            tg_token,
-                            tg_chat,
-                            f"⚠️ <b>OPS ALERT:</b> Scanner aborted cycle ({res['error']}).",
-                        )
+                run_scan_cycle(save_to_db=True, notify_telegram=True, respect_market_hours_for_tg=True)
                 time.sleep(120)
             except Exception as e:
                 WORKER_STATUS["last_error"] = str(e)
