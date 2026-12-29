@@ -280,6 +280,7 @@ class ScanRequest(BaseModel):
     min_vol_ratio: float = 1.5
     save_to_db: bool = True
     notify_telegram: bool = True
+    source: str = "BACKGROUND SCANNER: SETUP DETECTED"
 
 
 @app.post("/scan", dependencies=[Depends(require_api_key)])
@@ -292,6 +293,7 @@ def trigger_scan(req: ScanRequest = ScanRequest()):
         save_to_db=req.save_to_db,
         notify_telegram=req.notify_telegram,
         respect_market_hours_for_tg=True,
+        tg_header=req.source,
     )
     return json.loads(json.dumps(res, default=lambda o: o.item() if hasattr(o, "item") else str(o)))
 

@@ -125,6 +125,7 @@ def run_scan_cycle(
     save_to_db: bool = True,
     notify_telegram: bool = True,
     respect_market_hours_for_tg: bool = True,
+    tg_header: str = "BACKGROUND SCANNER: SETUP DETECTED",
 ) -> dict:
     """Run one scan cycle across tickers, gate signals, optionally save and alert."""
     scan_tickers = tickers or ALL_CATEGORIES["Nifty 50"]
@@ -228,7 +229,7 @@ def run_scan_cycle(
             tg_sent, _ = send_telegram_notification(
                 tg_token,
                 tg_chat,
-                _format_telegram_signals(found_signals, header="BACKGROUND SCANNER: SETUP DETECTED"),
+                _format_telegram_signals(found_signals, header=tg_header),
             )
 
     return {
