@@ -21,6 +21,7 @@ from utils.database import (
     get_available_dates,
     get_db_stats,
     get_recommendations,
+    sync_from_remote,
 )
 from utils.upstox_client import (
     _candles_to_df,
@@ -354,6 +355,12 @@ def list_dates(validity_days: int = Query(default=7, ge=1, le=90)):
 @app.get("/recommendations/stats", dependencies=[Depends(require_api_key)])
 def stats(validity_days: int = Query(default=7, ge=1, le=90)):
     return get_db_stats(validity_days=validity_days)
+
+
+@app.post("/recommendations/sync", dependencies=[Depends(require_api_key)])
+def sync_recommendations():
+    count = sync_from_remote()
+    return {"synced": count}
 
 
 class BacktestSignal(BaseModel):

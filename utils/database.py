@@ -120,6 +120,20 @@ def _ensure_hydrated() -> None:
         _HYDRATED = True
 
 
+def sync_from_remote() -> int:
+    """Force-pull all rows from Google Sheets into local SQLite."""
+    global _HYDRATED
+    remote = _fetch_all_rows_remote()
+    if not remote:
+        return 0
+    with _conn() as conn:
+        conn.execute("DELETE FROM recommendations")
+        conn.commit()
+    _insert_rows_local(remote)
+    _HYDRATED = True
+    return len(remote)
+
+
 def _fetch_all_rows() -> list[dict]:
     _ensure_hydrated()
     with _conn() as conn:
