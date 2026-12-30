@@ -109,13 +109,15 @@ def _ensure_hydrated() -> None:
     global _HYDRATED
     if _HYDRATED:
         return
-    _HYDRATED = True
     with _conn() as conn:
         count = conn.execute("SELECT COUNT(*) FROM recommendations").fetchone()[0]
-    if count == 0:
-        remote = _fetch_all_rows_remote()
-        if remote:
-            _insert_rows_local(remote)
+    if count > 0:
+        _HYDRATED = True
+        return
+    remote = _fetch_all_rows_remote()
+    if remote:
+        _insert_rows_local(remote)
+        _HYDRATED = True
 
 
 def _fetch_all_rows() -> list[dict]:
