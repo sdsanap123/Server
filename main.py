@@ -413,6 +413,13 @@ def _paper_conn() -> sqlite3.Connection:
     for col, col_def in migrations:
         if col not in existing:
             conn.execute(f"ALTER TABLE paper_trades ADD COLUMN {col} {col_def}")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS paper_wallet (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            cash REAL NOT NULL DEFAULT 100000.0
+        )"""
+    )
+    conn.execute("INSERT OR IGNORE INTO paper_wallet (id, cash) VALUES (1, 100000.0)")
     return conn
 
 
@@ -511,6 +518,28 @@ class PaperTradeClose(BaseModel):
     exit_price: float = 0.0
 
 
+class PaperFundsAdd(BaseModel):
+    amount: float
+
+
+@app.get("/paper-funds", dependencies=[Depends(require_api_key)])
+def get_paper_funds():
+    with _paper_conn() as conn:
+        cash = float(conn.execute("SELECT cash FROM paper_wallet WHERE id = 1").fetchone()[0])
+    return {"available_cash": round(cash, 2)}
+
+
+@app.post("/paper-funds/add", dependencies=[Depends(require_api_key)])
+def add_paper_funds(req: PaperFundsAdd):
+    if req.amount <= 0:
+        raise HTTPException(status_code=400, detail="Amount must be positive")
+    with _paper_conn() as conn:
+        conn.execute("UPDATE paper_wallet SET cash = cash + ? WHERE id = 1", (req.amount,))
+        conn.commit()
+        cash = float(conn.execute("SELECT cash FROM paper_wallet WHERE id = 1").fetchone()[0])
+    return {"available_cash": round(cash, 2)}
+
+
 @app.post("/paper-trades", dependencies=[Depends(require_api_key)])
 def create_paper_trade(req: PaperTradeCreate):
     price = req.buy_price
@@ -527,8 +556,13 @@ def create_paper_trade(req: PaperTradeCreate):
     stop_loss = round(price - risk_unit, 2)
     target_price = round(price + risk_unit * r_mult, 2)
     qty = max(1, req.qty)
+    cost = round(price * qty, 2)
     exit_mode = req.exit_mode.upper() if req.exit_mode.upper() in ("PARTIAL_EMA9", "FIXED_R") else "PARTIAL_EMA9"
     with _paper_conn() as conn:
+        cash = float(conn.execute("SELECT cash FROM paper_wallet WHERE id = 1").fetchone()[0])
+        if cash < cost:
+            raise HTTPException(status_code=400, detail=f"Insufficient paper funds (need ₹{cost:.2f}, have ₹{cash:.2f})")
+        conn.execute("UPDATE paper_wallet SET cash = cash - ? WHERE id = 1", (cost,))
         cur = conn.execute(
             """INSERT INTO paper_trades
                (symbol, direction, option_symbol, instrument_key, strike, expiry, moneyness, qty,
@@ -566,6 +600,7 @@ def create_paper_trade(req: PaperTradeCreate):
 def list_paper_trades():
     with _paper_conn() as conn:
         rows = [dict(r) for r in conn.execute("SELECT * FROM paper_trades ORDER BY id DESC").fetchall()]
+        cash = float(conn.execute("SELECT cash FROM paper_wallet WHERE id = 1").fetchone()[0])
 
     now_ist = _get_ist_now()
     is_eod = now_ist.weekday() < 5 and (now_ist.hour * 60 + now_ist.minute) >= (15 * 60 + 25)
@@ -631,6 +666,9 @@ def list_paper_trades():
                 with _paper_conn() as conn:
                     if closed_now:
                         now_str = now_ist.strftime("%Y-%m-%d %H:%M:%S")
+                        proceeds = round(curr * float(row.get("remaining_qty") if row.get("remaining_qty") is not None else qty), 2)
+                        conn.execute("UPDATE paper_wallet SET cash = cash + ? WHERE id = 1", (proceeds,))
+                        cash += proceeds
                         conn.execute(
                             """UPDATE paper_trades
                                SET status='CLOSED', current_price=?, exit_price=?, closed_at=?,
@@ -640,6 +678,12 @@ def list_paper_trades():
                             (curr, curr, now_str, partial_booked, round(realized_so_far, 2), sl_p, ema9_stop, exit_reason, row["id"]),
                         )
                     else:
+                        if partial_booked and not int(row.get("partial_booked") or 0):
+                            prev_rem = float(row.get("remaining_qty") if row.get("remaining_qty") is not None else qty)
+                            booked_qty = prev_rem - rem_qty
+                            proceeds = round(curr * booked_qty, 2)
+                            conn.execute("UPDATE paper_wallet SET cash = cash + ? WHERE id = 1", (proceeds,))
+                            cash += proceeds
                         conn.execute(
                             """UPDATE paper_trades
                                SET current_price=?, remaining_qty=?, partial_booked=?, realized_pnl=?,
@@ -684,6 +728,7 @@ def list_paper_trades():
             "realized_pnl": round(realized_total, 2),
             "unrealized_pnl": round(unrealized_total, 2),
             "total_pnl": round(realized_total + unrealized_total, 2),
+            "available_cash": round(cash, 2),
         },
         "trades": rows,
     }
@@ -703,6 +748,9 @@ def close_paper_trade(trade_id: int, req: PaperTradeClose = PaperTradeClose()):
             ltp = _fetch_option_ltp(row["instrument_key"])
             exit_p = round(ltp, 2) if ltp is not None else float(row.get("current_price") or row["buy_price"])
         now_str = _get_ist_now().strftime("%Y-%m-%d %H:%M:%S")
+        rem_qty = float(row.get("remaining_qty") if row.get("remaining_qty") is not None else row["qty"])
+        proceeds = round(exit_p * rem_qty, 2)
+        conn.execute("UPDATE paper_wallet SET cash = cash + ? WHERE id = 1", (proceeds,))
         conn.execute(
             "UPDATE paper_trades SET status = 'CLOSED', exit_price = ?, current_price = ?, closed_at = ? WHERE id = ?",
             (exit_p, exit_p, now_str, trade_id),
