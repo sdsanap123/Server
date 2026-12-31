@@ -396,7 +396,46 @@ def _paper_conn() -> sqlite3.Connection:
             closed_at TEXT
         )"""
     )
+    # Safe migrations for exit strategy columns
+    existing = {r[1] for r in conn.execute("PRAGMA table_info(paper_trades)").fetchall()}
+    migrations = [
+        ("exit_mode", "TEXT NOT NULL DEFAULT 'PARTIAL_EMA9'"),
+        ("morning_boost", "INTEGER NOT NULL DEFAULT 1"),
+        ("target_price", "REAL NOT NULL DEFAULT 0.0"),
+        ("stop_loss", "REAL NOT NULL DEFAULT 0.0"),
+        ("remaining_qty", "REAL NOT NULL DEFAULT 1.0"),
+        ("partial_booked", "INTEGER NOT NULL DEFAULT 0"),
+        ("realized_pnl", "REAL NOT NULL DEFAULT 0.0"),
+        ("ema9_stop", "REAL"),
+        ("exit_reason", "TEXT"),
+        ("boost_applied", "INTEGER NOT NULL DEFAULT 0"),
+    ]
+    for col, col_def in migrations:
+        if col not in existing:
+            conn.execute(f"ALTER TABLE paper_trades ADD COLUMN {col} {col_def}")
     return conn
+
+
+def _fetch_option_ema9(instrument_key: str) -> Optional[float]:
+    try:
+        df = _fetch_option_ohlc(instrument_key, interval="1m", period="3d")
+        if df is not None and not df.empty and len(df) >= 9:
+            return float(df["Close"].ewm(span=9, adjust=False).mean().iloc[-1])
+    except Exception:
+        pass
+    return None
+
+
+def _is_morning_boost(vol_ratio: float, signal_time_ist: str) -> bool:
+    if vol_ratio < 2.8:
+        return False
+    try:
+        ts = _to_ist_naive(signal_time_ist)
+        if pd.notna(ts):
+            return (ts.hour * 60 + ts.minute) < (11 * 60 + 30)
+    except Exception:
+        pass
+    return False
 
 
 def _fetch_option_ltp(instrument_key: str) -> Optional[float]:
@@ -462,6 +501,10 @@ class PaperTradeCreate(BaseModel):
     moneyness: str
     qty: int = 1
     buy_price: float = 0.0
+    exit_mode: str = "PARTIAL_EMA9"
+    morning_boost: bool = True
+    vol_ratio: float = 0.0
+    signal_time_ist: str = ""
 
 
 class PaperTradeClose(BaseModel):
@@ -477,11 +520,21 @@ def create_paper_trade(req: PaperTradeCreate):
     if price <= 0:
         raise HTTPException(status_code=400, detail="Could not determine live option price")
     now_str = _get_ist_now().strftime("%Y-%m-%d %H:%M:%S")
+    boost = req.morning_boost and _is_morning_boost(req.vol_ratio, req.signal_time_ist or now_str)
+    # Option-level risk unit = 8% of premium; target = 2.0R on Morning Boost else 1.5R
+    r_mult = 2.0 if boost else 1.5
+    risk_unit = price * 0.08
+    stop_loss = round(price - risk_unit, 2)
+    target_price = round(price + risk_unit * r_mult, 2)
+    qty = max(1, req.qty)
+    exit_mode = req.exit_mode.upper() if req.exit_mode.upper() in ("PARTIAL_EMA9", "FIXED_R") else "PARTIAL_EMA9"
     with _paper_conn() as conn:
         cur = conn.execute(
             """INSERT INTO paper_trades
-               (symbol, direction, option_symbol, instrument_key, strike, expiry, moneyness, qty, buy_price, current_price, status, opened_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)""",
+               (symbol, direction, option_symbol, instrument_key, strike, expiry, moneyness, qty,
+                buy_price, current_price, status, opened_at, exit_mode, morning_boost, target_price,
+                stop_loss, remaining_qty, partial_booked, realized_pnl, boost_applied)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, 0, 0.0, ?)""",
             (
                 req.symbol,
                 req.direction.upper(),
@@ -490,10 +543,16 @@ def create_paper_trade(req: PaperTradeCreate):
                 req.strike,
                 req.expiry,
                 req.moneyness.upper(),
-                max(1, req.qty),
+                qty,
                 price,
                 price,
                 now_str,
+                exit_mode,
+                1 if req.morning_boost else 0,
+                target_price,
+                stop_loss,
+                float(qty),
+                1 if boost else 0,
             ),
         )
         conn.commit()
@@ -508,38 +567,123 @@ def list_paper_trades():
     with _paper_conn() as conn:
         rows = [dict(r) for r in conn.execute("SELECT * FROM paper_trades ORDER BY id DESC").fetchall()]
 
-    realized = 0.0
-    unrealized = 0.0
+    now_ist = _get_ist_now()
+    is_eod = now_ist.weekday() < 5 and (now_ist.hour * 60 + now_ist.minute) >= (15 * 60 + 25)
+    realized_total = 0.0
+    unrealized_total = 0.0
     open_count = 0
     for row in rows:
-        qty = int(row.get("qty") or 1)
+        qty = float(row.get("qty") or 1)
+        rem_qty = float(row.get("remaining_qty") if row.get("remaining_qty") is not None else qty)
         buy = float(row.get("buy_price") or 0.0)
+        partial_booked = int(row.get("partial_booked") or 0)
+        realized_so_far = float(row.get("realized_pnl") or 0.0)
+        target_p = float(row.get("target_price") or 0.0)
+        sl_p = float(row.get("stop_loss") or 0.0)
+        exit_mode = str(row.get("exit_mode") or "PARTIAL_EMA9").upper()
+
         if row["status"] == "OPEN":
-            open_count += 1
             ltp = _fetch_option_ltp(row["instrument_key"])
             curr = round(ltp, 2) if ltp is not None else float(row.get("current_price") or buy)
+            closed_now = False
+            exit_reason = row.get("exit_reason")
+            ema9_stop = row.get("ema9_stop")
+
             if ltp is not None:
+                if exit_mode == "PARTIAL_EMA9":
+                    if not partial_booked:
+                        if target_p > 0 and curr >= target_p:
+                            book_qty = rem_qty * 0.5
+                            realized_so_far += (curr - buy) * book_qty
+                            rem_qty = rem_qty - book_qty
+                            partial_booked = 1
+                            sl_p = buy  # Move stop to breakeven
+                            ema9 = _fetch_option_ema9(row["instrument_key"])
+                            ema9_stop = round(max(buy, ema9), 2) if ema9 is not None else buy
+                            exit_reason = "50% Target Booked · Trailing 9-EMA"
+                        elif sl_p > 0 and curr <= sl_p:
+                            realized_so_far += (curr - buy) * rem_qty
+                            rem_qty = 0.0
+                            closed_now = True
+                            exit_reason = "SL Hit"
+                    else:
+                        ema9 = _fetch_option_ema9(row["instrument_key"])
+                        if ema9 is not None:
+                            ema9_stop = round(max(buy, ema9), 2)
+                        trail_stop = float(ema9_stop if ema9_stop is not None else buy)
+                        if curr <= trail_stop or is_eod:
+                            realized_so_far += (curr - buy) * rem_qty
+                            rem_qty = 0.0
+                            closed_now = True
+                            exit_reason = "9-EMA Trail Exit" if curr <= trail_stop else "EOD Exit"
+                else:  # FIXED_R
+                    if target_p > 0 and curr >= target_p:
+                        realized_so_far += (curr - buy) * rem_qty
+                        rem_qty = 0.0
+                        closed_now = True
+                        exit_reason = "Target Hit"
+                    elif sl_p > 0 and curr <= sl_p:
+                        realized_so_far += (curr - buy) * rem_qty
+                        rem_qty = 0.0
+                        closed_now = True
+                        exit_reason = "SL Hit"
+
                 with _paper_conn() as conn:
-                    conn.execute("UPDATE paper_trades SET current_price = ? WHERE id = ?", (curr, row["id"]))
+                    if closed_now:
+                        now_str = now_ist.strftime("%Y-%m-%d %H:%M:%S")
+                        conn.execute(
+                            """UPDATE paper_trades
+                               SET status='CLOSED', current_price=?, exit_price=?, closed_at=?,
+                                   remaining_qty=0.0, partial_booked=?, realized_pnl=?, stop_loss=?,
+                                   ema9_stop=?, exit_reason=?
+                               WHERE id=?""",
+                            (curr, curr, now_str, partial_booked, round(realized_so_far, 2), sl_p, ema9_stop, exit_reason, row["id"]),
+                        )
+                    else:
+                        conn.execute(
+                            """UPDATE paper_trades
+                               SET current_price=?, remaining_qty=?, partial_booked=?, realized_pnl=?,
+                                   stop_loss=?, ema9_stop=?, exit_reason=?
+                               WHERE id=?""",
+                            (curr, rem_qty, partial_booked, round(realized_so_far, 2), sl_p, ema9_stop, exit_reason, row["id"]),
+                        )
                     conn.commit()
+
             row["current_price"] = curr
-            pnl = round((curr - buy) * qty, 2)
+            row["remaining_qty"] = rem_qty
+            row["partial_booked"] = partial_booked
+            row["realized_pnl"] = round(realized_so_far, 2)
+            row["stop_loss"] = sl_p
+            row["ema9_stop"] = ema9_stop
+            row["exit_reason"] = exit_reason
+
+            if closed_now:
+                row["status"] = "CLOSED"
+                row["exit_price"] = curr
+                pnl = round(realized_so_far, 2)
+                realized_total += pnl
+            else:
+                open_count += 1
+                unreal = (curr - buy) * rem_qty
+                pnl = round(realized_so_far + unreal, 2)
+                unrealized_total += unreal
+                realized_total += realized_so_far
+
             row["pnl"] = pnl
-            row["pnl_pct"] = round(((curr - buy) / buy * 100), 2) if buy > 0 else 0.0
-            unrealized += pnl
+            row["pnl_pct"] = round((pnl / (buy * qty) * 100), 2) if buy * qty > 0 else 0.0
         else:
             exit_p = float(row.get("exit_price") or row.get("current_price") or buy)
-            pnl = round((exit_p - buy) * qty, 2)
+            pnl = round(realized_so_far if realized_so_far != 0 else (exit_p - buy) * qty, 2)
             row["pnl"] = pnl
-            row["pnl_pct"] = round(((exit_p - buy) / buy * 100), 2) if buy > 0 else 0.0
-            realized += pnl
+            row["pnl_pct"] = round((pnl / (buy * qty) * 100), 2) if buy * qty > 0 else 0.0
+            realized_total += pnl
 
     return {
         "summary": {
             "open_count": open_count,
-            "realized_pnl": round(realized, 2),
-            "unrealized_pnl": round(unrealized, 2),
-            "total_pnl": round(realized + unrealized, 2),
+            "realized_pnl": round(realized_total, 2),
+            "unrealized_pnl": round(unrealized_total, 2),
+            "total_pnl": round(realized_total + unrealized_total, 2),
         },
         "trades": rows,
     }
