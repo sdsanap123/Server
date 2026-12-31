@@ -27,6 +27,7 @@ WORKER_STATUS = {
     "last_scan_time": None,
     "last_found_count": 0,
     "last_error": None,
+    "telegram_enabled": os.getenv("TELEGRAM_ENABLED", "true").lower() not in ("0", "false", "no"),
 }
 
 
@@ -43,6 +44,8 @@ def is_market_session(now_ist: datetime | None = None) -> bool:
 def send_telegram_notification(
     bot_token: str, chat_id: str, message: str, html_mode: bool = True
 ) -> tuple[bool, str]:
+    if not WORKER_STATUS.get("telegram_enabled", True):
+        return False, "Telegram alerts disabled"
     token = (bot_token or "").strip()
     cid = (chat_id or "").strip()
     if not token or not cid:

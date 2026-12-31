@@ -274,6 +274,12 @@ def scanner_status():
     return {**WORKER_STATUS, "upstox_configured": is_configured(), "is_market_session": is_market_session()}
 
 
+@app.post("/settings/telegram", dependencies=[Depends(require_api_key)])
+def set_telegram_enabled(enabled: bool = Query(...)):
+    WORKER_STATUS["telegram_enabled"] = enabled
+    return {"telegram_enabled": enabled}
+
+
 class ScanRequest(BaseModel):
     tickers: Optional[list[str]] = None
     interval: str = "5m"
