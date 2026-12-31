@@ -423,6 +423,7 @@ def _paper_conn() -> sqlite3.Connection:
         ("ema9_stop", "REAL"),
         ("exit_reason", "TEXT"),
         ("boost_applied", "INTEGER NOT NULL DEFAULT 0"),
+        ("pending_sell_price", "REAL"),
     ]
     for col, col_def in migrations:
         if col not in existing:
@@ -513,6 +514,66 @@ def suggest_options(
     return {"symbol": symbol, "direction": direction.upper(), "options": suggestions}
 
 
+def _fetch_option_depth_raw(instrument_key: str) -> dict:
+    """Fetch Level 2 Market Depth (top 5 bid/ask) from Upstox full quote API."""
+    token = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
+    if not token or not instrument_key:
+        return {}
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+    try:
+        r = _get_session().get(
+            "https://api.upstox.com/v2/market-quote/quotes",
+            params={"instrument_key": instrument_key},
+            headers=headers,
+            timeout=6,
+        )
+        if r.status_code != 200:
+            return {}
+        data = r.json().get("data", {})
+        quote = next(iter(data.values()), {}) if isinstance(data, dict) else {}
+        depth = quote.get("depth") or {}
+        buy = [
+            {
+                "price": float(lv.get("price") or 0.0),
+                "quantity": int(lv.get("quantity") or 0),
+                "orders": int(lv.get("orders") or 0),
+            }
+            for lv in (depth.get("buy") or [])[:5]
+        ]
+        sell = [
+            {
+                "price": float(lv.get("price") or 0.0),
+                "quantity": int(lv.get("quantity") or 0),
+                "orders": int(lv.get("orders") or 0),
+            }
+            for lv in (depth.get("sell") or [])[:5]
+        ]
+        ltp = float(quote.get("last_price") or 0.0)
+        best_bid = next((x["price"] for x in buy if x["price"] > 0), 0.0)
+        best_ask = next((x["price"] for x in sell if x["price"] > 0), 0.0)
+        return {
+            "instrument_key": instrument_key,
+            "ltp": round(ltp, 2),
+            "best_bid": round(best_bid, 2),
+            "best_ask": round(best_ask, 2),
+            "buy": buy,
+            "sell": sell,
+        }
+    except Exception:
+        return {}
+
+
+@app.get("/options/depth", dependencies=[Depends(require_api_key)])
+def get_option_depth(instrument_key: str = Query(...)):
+    """Fetch Level 2 Market Depth (top 5 bid/ask levels) from Upstox full quote API."""
+    if not is_configured():
+        raise HTTPException(status_code=503, detail="Upstox token not configured")
+    res = _fetch_option_depth_raw(instrument_key)
+    if not res:
+        raise HTTPException(status_code=502, detail="Could not fetch option depth from Upstox")
+    return res
+
+
 class PaperTradeCreate(BaseModel):
     symbol: str
     direction: str
@@ -557,33 +618,45 @@ def add_paper_funds(req: PaperFundsAdd):
 
 @app.post("/paper-trades", dependencies=[Depends(require_api_key)])
 def create_paper_trade(req: PaperTradeCreate):
-    price = req.buy_price
-    if price <= 0:
-        ltp = _fetch_option_ltp(req.instrument_key)
-        price = round(ltp, 2) if ltp is not None else 0.0
-    if price <= 0:
+    depth = _fetch_option_depth_raw(req.instrument_key)
+    avail_ask = float(depth.get("best_ask") or depth.get("ltp") or 0.0)
+    limit_price = req.buy_price
+    if limit_price <= 0:
+        limit_price = avail_ask
+    if limit_price <= 0:
         raise HTTPException(status_code=400, detail="Could not determine live option price")
+
+    # Limit order check: if market best_ask is available at or below limit_price, fill immediately at best_ask
+    if avail_ask > 0 and avail_ask > limit_price:
+        status = "PENDING_BUY"
+        fill_price = limit_price
+        exit_reason = f"Waiting for Buy Limit ≤ ₹{limit_price:.2f} (Ask ₹{avail_ask:.2f})"
+    else:
+        status = "OPEN"
+        fill_price = avail_ask if avail_ask > 0 else limit_price
+        exit_reason = None
+
     now_str = _get_ist_now().strftime("%Y-%m-%d %H:%M:%S")
     boost = req.morning_boost and _is_morning_boost(req.vol_ratio, req.signal_time_ist or now_str)
-    # Option-level risk unit = 8% of premium; target = 2.0R on Morning Boost else 1.5R
     r_mult = 2.0 if boost else 1.5
-    risk_unit = price * 0.08
-    stop_loss = round(price - risk_unit, 2)
-    target_price = round(price + risk_unit * r_mult, 2)
+    risk_unit = fill_price * 0.08
+    stop_loss = round(fill_price - risk_unit, 2)
+    target_price = round(fill_price + risk_unit * r_mult, 2)
     qty = max(1, req.qty)
-    cost = round(price * qty, 2)
+    cost = round(fill_price * qty, 2)
     exit_mode = req.exit_mode.upper() if req.exit_mode.upper() in ("PARTIAL_EMA9", "FIXED_R") else "PARTIAL_EMA9"
     with _paper_conn() as conn:
-        cash = float(conn.execute("SELECT cash FROM paper_wallet WHERE id = 1").fetchone()[0])
-        if cash < cost:
-            raise HTTPException(status_code=400, detail=f"Insufficient paper funds (need ₹{cost:.2f}, have ₹{cash:.2f})")
-        conn.execute("UPDATE paper_wallet SET cash = cash - ? WHERE id = 1", (cost,))
+        if status == "OPEN":
+            cash = float(conn.execute("SELECT cash FROM paper_wallet WHERE id = 1").fetchone()[0])
+            if cash < cost:
+                raise HTTPException(status_code=400, detail=f"Insufficient paper funds (need ₹{cost:.2f}, have ₹{cash:.2f})")
+            conn.execute("UPDATE paper_wallet SET cash = cash - ? WHERE id = 1", (cost,))
         cur = conn.execute(
             """INSERT INTO paper_trades
                (symbol, direction, option_symbol, instrument_key, strike, expiry, moneyness, qty,
                 buy_price, current_price, status, opened_at, exit_mode, morning_boost, target_price,
-                stop_loss, remaining_qty, partial_booked, realized_pnl, boost_applied)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, 0, 0.0, ?)""",
+                stop_loss, remaining_qty, partial_booked, realized_pnl, boost_applied, exit_reason)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0.0, ?, ?)""",
             (
                 req.symbol,
                 req.direction.upper(),
@@ -593,8 +666,9 @@ def create_paper_trade(req: PaperTradeCreate):
                 req.expiry,
                 req.moneyness.upper(),
                 qty,
-                price,
-                price,
+                fill_price,
+                avail_ask if avail_ask > 0 else fill_price,
+                status,
                 now_str,
                 exit_mode,
                 1 if req.morning_boost else 0,
@@ -602,6 +676,7 @@ def create_paper_trade(req: PaperTradeCreate):
                 stop_loss,
                 float(qty),
                 1 if boost else 0,
+                exit_reason,
             ),
         )
         conn.commit()
@@ -631,6 +706,87 @@ def list_paper_trades():
         target_p = float(row.get("target_price") or 0.0)
         sl_p = float(row.get("stop_loss") or 0.0)
         exit_mode = str(row.get("exit_mode") or "PARTIAL_EMA9").upper()
+
+        if row["status"] == "PENDING_BUY":
+            depth = _fetch_option_depth_raw(row["instrument_key"])
+            avail_ask = float(depth.get("best_ask") or depth.get("ltp") or 0.0)
+            limit_p = float(row.get("buy_price") or 0.0)
+            if avail_ask > 0:
+                row["current_price"] = round(avail_ask, 2)
+                if avail_ask <= limit_p:
+                    cost = round(avail_ask * qty, 2)
+                    if cash >= cost:
+                        boost = int(row.get("boost_applied") or 0) == 1
+                        r_mult = 2.0 if boost else 1.5
+                        risk_unit = avail_ask * 0.08
+                        sl_new = round(avail_ask - risk_unit, 2)
+                        tgt_new = round(avail_ask + risk_unit * r_mult, 2)
+                        with _paper_conn() as conn:
+                            conn.execute("UPDATE paper_wallet SET cash = cash - ? WHERE id = 1", (cost,))
+                            conn.execute(
+                                """UPDATE paper_trades
+                                   SET status='OPEN', buy_price=?, current_price=?, stop_loss=?, target_price=?,
+                                       exit_reason=?
+                                   WHERE id=?""",
+                                (avail_ask, avail_ask, sl_new, tgt_new, "Limit Buy Filled", row["id"]),
+                            )
+                            conn.commit()
+                        cash -= cost
+                        row["status"] = "OPEN"
+                        row["buy_price"] = avail_ask
+                        row["stop_loss"] = sl_new
+                        row["target_price"] = tgt_new
+                        row["exit_reason"] = "Limit Buy Filled"
+                        open_count += 1
+                    else:
+                        row["exit_reason"] = f"Insufficient funds for fill @ ₹{avail_ask:.2f}"
+                else:
+                    row["exit_reason"] = f"Waiting for Buy Limit ≤ ₹{limit_p:.2f} (Ask ₹{avail_ask:.2f})"
+            row["pnl"] = 0.0
+            row["pnl_pct"] = 0.0
+            continue
+
+        if row["status"] == "PENDING_SELL":
+            depth = _fetch_option_depth_raw(row["instrument_key"])
+            avail_bid = float(depth.get("best_bid") or depth.get("ltp") or 0.0)
+            limit_sell = float(row.get("pending_sell_price") or row.get("current_price") or buy)
+            if avail_bid > 0:
+                row["current_price"] = round(avail_bid, 2)
+                if avail_bid >= limit_sell:
+                    realized_so_far += (avail_bid - buy) * rem_qty
+                    proceeds = round(avail_bid * rem_qty, 2)
+                    now_str = now_ist.strftime("%Y-%m-%d %H:%M:%S")
+                    with _paper_conn() as conn:
+                        conn.execute("UPDATE paper_wallet SET cash = cash + ? WHERE id = 1", (proceeds,))
+                        conn.execute(
+                            """UPDATE paper_trades
+                               SET status='CLOSED', exit_price=?, current_price=?, closed_at=?,
+                                   remaining_qty=0.0, realized_pnl=?, exit_reason='Limit Sell Filled'
+                               WHERE id=?""",
+                            (avail_bid, avail_bid, now_str, round(realized_so_far, 2), row["id"]),
+                        )
+                        conn.commit()
+                    cash += proceeds
+                    row["status"] = "CLOSED"
+                    row["exit_price"] = avail_bid
+                    row["realized_pnl"] = round(realized_so_far, 2)
+                    row["exit_reason"] = "Limit Sell Filled"
+                    pnl = round(realized_so_far, 2)
+                    row["pnl"] = pnl
+                    row["pnl_pct"] = round((pnl / (buy * qty) * 100), 2) if buy * qty > 0 else 0.0
+                    realized_total += pnl
+                    continue
+                else:
+                    row["exit_reason"] = f"Waiting for Sell Limit ≥ ₹{limit_sell:.2f} (Bid ₹{avail_bid:.2f})"
+            open_count += 1
+            curr = float(row.get("current_price") or buy)
+            unreal = (curr - buy) * rem_qty
+            pnl = round(realized_so_far + unreal, 2)
+            row["pnl"] = pnl
+            row["pnl_pct"] = round((pnl / (buy * qty) * 100), 2) if buy * qty > 0 else 0.0
+            unrealized_total += unreal
+            realized_total += realized_so_far
+            continue
 
         if row["status"] == "OPEN":
             ltp = _fetch_option_ltp(row["instrument_key"])
@@ -756,26 +912,62 @@ def close_paper_trade(trade_id: int, req: PaperTradeClose = PaperTradeClose()):
         if not row:
             raise HTTPException(status_code=404, detail="Paper trade not found")
         row = dict(row)
-        if row["status"] != "OPEN":
+        if row["status"] == "CLOSED":
             return row
-        exit_p = req.exit_price
-        if exit_p <= 0:
-            ltp = _fetch_option_ltp(row["instrument_key"])
-            exit_p = round(ltp, 2) if ltp is not None else float(row.get("current_price") or row["buy_price"])
+        if row["status"] == "PENDING_BUY":
+            now_str = _get_ist_now().strftime("%Y-%m-%d %H:%M:%S")
+            conn.execute(
+                "UPDATE paper_trades SET status='CLOSED', closed_at=?, exit_reason='Buy Limit Cancelled' WHERE id=?",
+                (now_str, trade_id),
+            )
+            conn.commit()
+            updated = dict(conn.execute("SELECT * FROM paper_trades WHERE id = ?", (trade_id,)).fetchone())
+            updated["pnl"] = 0.0
+            updated["pnl_pct"] = 0.0
+            return updated
+
+        depth = _fetch_option_depth_raw(row["instrument_key"])
+        avail_bid = float(depth.get("best_bid") or depth.get("ltp") or row.get("current_price") or row["buy_price"])
+        limit_sell = req.exit_price
+        if limit_sell <= 0:
+            limit_sell = avail_bid
+
+        # Limit sell check: if available best_bid is below limit_sell, keep pending
+        if avail_bid > 0 and avail_bid < limit_sell:
+            reason = f"Waiting for Sell Limit ≥ ₹{limit_sell:.2f} (Bid ₹{avail_bid:.2f})"
+            conn.execute(
+                "UPDATE paper_trades SET status='PENDING_SELL', pending_sell_price=?, current_price=?, exit_reason=? WHERE id=?",
+                (limit_sell, avail_bid, reason, trade_id),
+            )
+            conn.commit()
+            updated = dict(conn.execute("SELECT * FROM paper_trades WHERE id = ?", (trade_id,)).fetchone())
+            buy = float(updated["buy_price"])
+            qty = float(updated["qty"])
+            rem = float(updated.get("remaining_qty") if updated.get("remaining_qty") is not None else qty)
+            realized_so_far = float(updated.get("realized_pnl") or 0.0)
+            updated["pnl"] = round(realized_so_far + (avail_bid - buy) * rem, 2)
+            updated["pnl_pct"] = round((updated["pnl"] / (buy * qty) * 100), 2) if buy * qty > 0 else 0.0
+            return updated
+
+        exit_p = avail_bid if avail_bid > 0 else limit_sell
         now_str = _get_ist_now().strftime("%Y-%m-%d %H:%M:%S")
         rem_qty = float(row.get("remaining_qty") if row.get("remaining_qty") is not None else row["qty"])
+        buy = float(row["buy_price"])
+        qty = float(row["qty"])
+        realized_so_far = float(row.get("realized_pnl") or 0.0) + (exit_p - buy) * rem_qty
         proceeds = round(exit_p * rem_qty, 2)
         conn.execute("UPDATE paper_wallet SET cash = cash + ? WHERE id = 1", (proceeds,))
         conn.execute(
-            "UPDATE paper_trades SET status = 'CLOSED', exit_price = ?, current_price = ?, closed_at = ? WHERE id = ?",
-            (exit_p, exit_p, now_str, trade_id),
+            """UPDATE paper_trades
+               SET status='CLOSED', exit_price=?, current_price=?, closed_at=?,
+                   remaining_qty=0.0, realized_pnl=?, pending_sell_price=NULL, exit_reason='Sold'
+               WHERE id=?""",
+            (exit_p, exit_p, now_str, round(realized_so_far, 2), trade_id),
         )
         conn.commit()
         updated = dict(conn.execute("SELECT * FROM paper_trades WHERE id = ?", (trade_id,)).fetchone())
-    buy = float(updated["buy_price"])
-    qty = int(updated["qty"])
-    updated["pnl"] = round((exit_p - buy) * qty, 2)
-    updated["pnl_pct"] = round(((exit_p - buy) / buy * 100), 2) if buy > 0 else 0.0
+    updated["pnl"] = round(realized_so_far, 2)
+    updated["pnl_pct"] = round((updated["pnl"] / (buy * qty) * 100), 2) if buy * qty > 0 else 0.0
     return updated
 
 
