@@ -130,6 +130,7 @@ def _find_option_contract(symbol: str, signal_date, entry_price: float, directio
             "trading_symbol": chosen.get("trading_symbol"),
             "strike": chosen.get("strike_price"),
             "expiry": expiry,
+            "lot_size": int(chosen.get("lot_size") or 1),
         }
     except Exception:
         return {}
@@ -493,6 +494,7 @@ def suggest_options(
                 "instrument_key": c["instrument_key"],
                 "strike": float(c.get("strike") or 0.0),
                 "expiry": str(c.get("expiry") or ""),
+                "lot_size": int(c.get("lot_size") or 1),
                 "ltp": round(ltp, 2) if ltp is not None else 0.0,
             })
     return {"symbol": symbol, "direction": direction.upper(), "options": suggestions}
