@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import sqlite3
 import time
 from datetime import datetime, timedelta
 from typing import Optional
@@ -367,6 +368,208 @@ def stats(validity_days: int = Query(default=7, ge=1, le=90)):
 def sync_recommendations():
     count = sync_from_remote()
     return {"synced": count}
+
+
+# ── Paper Trading & Option Suggestions ─────────────────────────────────────────
+_PAPER_DB_PATH = os.getenv("PAPER_DB_PATH", "paper_trades.db")
+
+
+def _paper_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(_PAPER_DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS paper_trades (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            option_symbol TEXT NOT NULL,
+            instrument_key TEXT NOT NULL,
+            strike REAL NOT NULL,
+            expiry TEXT NOT NULL,
+            moneyness TEXT NOT NULL,
+            qty INTEGER NOT NULL DEFAULT 1,
+            buy_price REAL NOT NULL,
+            current_price REAL NOT NULL,
+            exit_price REAL,
+            status TEXT NOT NULL DEFAULT 'OPEN',
+            opened_at TEXT NOT NULL,
+            closed_at TEXT
+        )"""
+    )
+    return conn
+
+
+def _fetch_option_ltp(instrument_key: str) -> Optional[float]:
+    """Fetch live LTP for an Upstox option instrument_key, falling back to latest 1m close."""
+    token = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
+    if not token or not instrument_key:
+        return None
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+    try:
+        r = _get_session().get(
+            "https://api.upstox.com/v2/market-quote/ltp",
+            params={"instrument_key": instrument_key},
+            headers=headers,
+            timeout=6,
+        )
+        if r.status_code == 200:
+            data = r.json().get("data", {})
+            for val in data.values():
+                ltp = val.get("last_price")
+                if ltp is not None:
+                    return float(ltp)
+    except Exception:
+        pass
+    try:
+        df = _fetch_option_ohlc(instrument_key, interval="1m", period="3d")
+        if not df.empty:
+            return float(df["Close"].iloc[-1])
+    except Exception:
+        pass
+    return None
+
+
+@app.get("/options/suggest", dependencies=[Depends(require_api_key)])
+def suggest_options(
+    symbol: str = Query(...),
+    entry: float = Query(...),
+    direction: str = Query(...),
+):
+    today_str = _get_ist_now().strftime("%Y-%m-%d")
+    suggestions = []
+    for moneyness in ("ATM", "ITM"):
+        c = _find_option_contract(symbol, today_str, entry, direction, moneyness)
+        if c.get("instrument_key"):
+            ltp = _fetch_option_ltp(c["instrument_key"])
+            suggestions.append({
+                "moneyness": moneyness,
+                "option_symbol": c.get("trading_symbol", ""),
+                "instrument_key": c["instrument_key"],
+                "strike": float(c.get("strike") or 0.0),
+                "expiry": str(c.get("expiry") or ""),
+                "ltp": round(ltp, 2) if ltp is not None else 0.0,
+            })
+    return {"symbol": symbol, "direction": direction.upper(), "options": suggestions}
+
+
+class PaperTradeCreate(BaseModel):
+    symbol: str
+    direction: str
+    option_symbol: str
+    instrument_key: str
+    strike: float
+    expiry: str
+    moneyness: str
+    qty: int = 1
+    buy_price: float = 0.0
+
+
+class PaperTradeClose(BaseModel):
+    exit_price: float = 0.0
+
+
+@app.post("/paper-trades", dependencies=[Depends(require_api_key)])
+def create_paper_trade(req: PaperTradeCreate):
+    price = req.buy_price
+    if price <= 0:
+        ltp = _fetch_option_ltp(req.instrument_key)
+        price = round(ltp, 2) if ltp is not None else 0.0
+    if price <= 0:
+        raise HTTPException(status_code=400, detail="Could not determine live option price")
+    now_str = _get_ist_now().strftime("%Y-%m-%d %H:%M:%S")
+    with _paper_conn() as conn:
+        cur = conn.execute(
+            """INSERT INTO paper_trades
+               (symbol, direction, option_symbol, instrument_key, strike, expiry, moneyness, qty, buy_price, current_price, status, opened_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)""",
+            (
+                req.symbol,
+                req.direction.upper(),
+                req.option_symbol,
+                req.instrument_key,
+                req.strike,
+                req.expiry,
+                req.moneyness.upper(),
+                max(1, req.qty),
+                price,
+                price,
+                now_str,
+            ),
+        )
+        conn.commit()
+        row = dict(conn.execute("SELECT * FROM paper_trades WHERE id = ?", (cur.lastrowid,)).fetchone())
+    row["pnl"] = 0.0
+    row["pnl_pct"] = 0.0
+    return row
+
+
+@app.get("/paper-trades", dependencies=[Depends(require_api_key)])
+def list_paper_trades():
+    with _paper_conn() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM paper_trades ORDER BY id DESC").fetchall()]
+
+    realized = 0.0
+    unrealized = 0.0
+    open_count = 0
+    for row in rows:
+        qty = int(row.get("qty") or 1)
+        buy = float(row.get("buy_price") or 0.0)
+        if row["status"] == "OPEN":
+            open_count += 1
+            ltp = _fetch_option_ltp(row["instrument_key"])
+            curr = round(ltp, 2) if ltp is not None else float(row.get("current_price") or buy)
+            if ltp is not None:
+                with _paper_conn() as conn:
+                    conn.execute("UPDATE paper_trades SET current_price = ? WHERE id = ?", (curr, row["id"]))
+                    conn.commit()
+            row["current_price"] = curr
+            pnl = round((curr - buy) * qty, 2)
+            row["pnl"] = pnl
+            row["pnl_pct"] = round(((curr - buy) / buy * 100), 2) if buy > 0 else 0.0
+            unrealized += pnl
+        else:
+            exit_p = float(row.get("exit_price") or row.get("current_price") or buy)
+            pnl = round((exit_p - buy) * qty, 2)
+            row["pnl"] = pnl
+            row["pnl_pct"] = round(((exit_p - buy) / buy * 100), 2) if buy > 0 else 0.0
+            realized += pnl
+
+    return {
+        "summary": {
+            "open_count": open_count,
+            "realized_pnl": round(realized, 2),
+            "unrealized_pnl": round(unrealized, 2),
+            "total_pnl": round(realized + unrealized, 2),
+        },
+        "trades": rows,
+    }
+
+
+@app.post("/paper-trades/{trade_id}/close", dependencies=[Depends(require_api_key)])
+def close_paper_trade(trade_id: int, req: PaperTradeClose = PaperTradeClose()):
+    with _paper_conn() as conn:
+        row = conn.execute("SELECT * FROM paper_trades WHERE id = ?", (trade_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Paper trade not found")
+        row = dict(row)
+        if row["status"] != "OPEN":
+            return row
+        exit_p = req.exit_price
+        if exit_p <= 0:
+            ltp = _fetch_option_ltp(row["instrument_key"])
+            exit_p = round(ltp, 2) if ltp is not None else float(row.get("current_price") or row["buy_price"])
+        now_str = _get_ist_now().strftime("%Y-%m-%d %H:%M:%S")
+        conn.execute(
+            "UPDATE paper_trades SET status = 'CLOSED', exit_price = ?, current_price = ?, closed_at = ? WHERE id = ?",
+            (exit_p, exit_p, now_str, trade_id),
+        )
+        conn.commit()
+        updated = dict(conn.execute("SELECT * FROM paper_trades WHERE id = ?", (trade_id,)).fetchone())
+    buy = float(updated["buy_price"])
+    qty = int(updated["qty"])
+    updated["pnl"] = round((exit_p - buy) * qty, 2)
+    updated["pnl_pct"] = round(((exit_p - buy) / buy * 100), 2) if buy > 0 else 0.0
+    return updated
 
 
 class BacktestSignal(BaseModel):
