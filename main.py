@@ -365,6 +365,19 @@ def stats(validity_days: int = Query(default=7, ge=1, le=90)):
     return get_db_stats(validity_days=validity_days)
 
 
+@app.get("/recommendations/recent", dependencies=[Depends(require_api_key)])
+def recent_recommendations(minutes: int = Query(default=60, ge=5, le=1440)):
+    cutoff = _to_ist_naive(_get_ist_now() - timedelta(minutes=minutes))
+    rows = get_recommendations(validity_days=2)
+    recent = []
+    for r in rows:
+        ts = _to_ist_naive(r.get("timestamp_ist"))
+        if pd.notna(ts) and ts >= cutoff:
+            recent.append(r)
+    recent.sort(key=lambda r: str(r.get("timestamp_ist", "")), reverse=True)
+    return {"count": len(recent), "recommendations": recent}
+
+
 @app.post("/recommendations/sync", dependencies=[Depends(require_api_key)])
 def sync_recommendations():
     count = sync_from_remote()
