@@ -1,5 +1,6 @@
 """FastAPI backend for the Options Signal Scanner & Backtester (Android / cloud client)."""
 
+import asyncio
 import io
 import json
 import os
@@ -33,7 +34,14 @@ from utils.upstox_client import (
     get_login_url,
     is_configured,
 )
-from scanner import WORKER_STATUS, is_market_session, run_scan_cycle, start_background_scanner
+from scanner import (
+    WORKER_STATUS,
+    is_market_session,
+    run_scan_cycle,
+    start_background_scanner,
+    subscribe_signals,
+    unsubscribe_signals,
+)
 from utils.state_store import init_state_store
 
 _OPT_CONTRACTS_CACHE: dict[str, list[dict]] = {}
@@ -376,6 +384,31 @@ def recent_recommendations(minutes: int = Query(default=60, ge=5, le=1440)):
             recent.append(r)
     recent.sort(key=lambda r: str(r.get("timestamp_ist", "")), reverse=True)
     return {"count": len(recent), "recommendations": recent}
+
+
+@app.get("/recommendations/stream", dependencies=[Depends(require_api_key)])
+async def stream_recommendations():
+    """Server-Sent Events stream that pushes immediately when new signals are generated."""
+    sub = subscribe_signals()
+    _, queue = sub
+
+    async def event_gen():
+        try:
+            yield ": connected\n\n"
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=25.0)
+                    yield f"data: {json.dumps(event)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            unsubscribe_signals(sub)
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.post("/recommendations/sync", dependencies=[Depends(require_api_key)])

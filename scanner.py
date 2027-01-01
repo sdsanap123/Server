@@ -1,5 +1,6 @@
 """Background market scanner, cooldown filter, and Telegram alerts for the FastAPI server."""
 
+import asyncio
 import logging
 import os
 import threading
@@ -21,6 +22,38 @@ _IST = pytz.timezone("Asia/Kolkata")
 COOLDOWN_SECONDS = 3600
 _SIGNAL_COOLDOWN: dict[tuple[str, str], float] = {}
 _COOLDOWN_LOCK = threading.Lock()
+
+_SSE_SUBSCRIBERS: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = []
+_SSE_LOCK = threading.Lock()
+
+
+def subscribe_signals() -> tuple[asyncio.AbstractEventLoop, asyncio.Queue]:
+    """Register an asyncio queue to receive real-time notifications of new signals."""
+    loop = asyncio.get_running_loop()
+    q: asyncio.Queue = asyncio.Queue(maxsize=32)
+    with _SSE_LOCK:
+        _SSE_SUBSCRIBERS.append((loop, q))
+    return loop, q
+
+
+def unsubscribe_signals(entry: tuple[asyncio.AbstractEventLoop, asyncio.Queue]) -> None:
+    with _SSE_LOCK:
+        try:
+            _SSE_SUBSCRIBERS.remove(entry)
+        except ValueError:
+            pass
+
+
+def publish_new_signals(count: int) -> None:
+    """Wake all connected SSE clients immediately when new signals are generated."""
+    payload = {"type": "new_signals", "count": count}
+    with _SSE_LOCK:
+        subs = list(_SSE_SUBSCRIBERS)
+    for loop, q in subs:
+        try:
+            loop.call_soon_threadsafe(lambda qq=q: qq.put_nowait(payload) if not qq.full() else None)
+        except RuntimeError:
+            pass
 
 WORKER_STATUS = {
     "is_running": False,
@@ -233,6 +266,9 @@ def run_scan_cycle(
     saved_count = 0
     if found_signals and save_to_db:
         saved_count = save_recommendations_batch(found_signals, validity_days=7)
+
+    if found_signals:
+        publish_new_signals(len(found_signals))
 
     tg_sent = False
     tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
