@@ -207,7 +207,8 @@ def analyze_ticker(
     st_period: int = 10,
     st_multiplier: float = 1.2,
     min_vol_ratio: float = 1.5,
-    min_risk_pct: float = 0.0015,
+    min_risk_pct: float = 0.0025,
+    max_risk_pct: float = 0.004,
     min_bar_completion: float = 0.5,
 ) -> Optional[Dict]:
     """
@@ -319,18 +320,18 @@ def analyze_ticker(
 
                 if direction == "LONG":
                     sl_raw = s_low - 0.1 * s_atr
-                    risk = max(abs(entry_price - sl_raw), entry_price * min_risk_pct)
+                    risk = min(max(abs(entry_price - sl_raw), entry_price * min_risk_pct), entry_price * max_risk_pct)
                     stop_loss = entry_price - risk
                     target_1_5 = entry_price + (1.5 * risk)
                     target_2_0 = entry_price + (2.0 * risk)
-                    sl_source = "Setup Low - 0.1*ATR"
+                    sl_source = "Setup Low - 0.1*ATR (clamped 0.25%-0.40%)"
                 else:
                     sl_raw = s_high + 0.1 * s_atr
-                    risk = max(abs(sl_raw - entry_price), entry_price * min_risk_pct)
+                    risk = min(max(abs(sl_raw - entry_price), entry_price * min_risk_pct), entry_price * max_risk_pct)
                     stop_loss = entry_price + risk
                     target_1_5 = entry_price - (1.5 * risk)
                     target_2_0 = entry_price - (2.0 * risk)
-                    sl_source = "Setup High + 0.1*ATR"
+                    sl_source = "Setup High + 0.1*ATR (clamped 0.25%-0.40%)"
 
                 risk_pct = (risk / entry_price) if entry_price else 0.0
                 return {

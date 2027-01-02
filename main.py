@@ -457,6 +457,7 @@ def _paper_conn() -> sqlite3.Connection:
         ("exit_reason", "TEXT"),
         ("boost_applied", "INTEGER NOT NULL DEFAULT 0"),
         ("pending_sell_price", "REAL"),
+        ("spot_stop_loss", "REAL NOT NULL DEFAULT 0.0"),
     ]
     for col, col_def in migrations:
         if col not in existing:
@@ -621,6 +622,7 @@ class PaperTradeCreate(BaseModel):
     morning_boost: bool = True
     vol_ratio: float = 0.0
     signal_time_ist: str = ""
+    spot_stop_loss: float = 0.0
 
 
 class PaperTradeClose(BaseModel):
@@ -688,8 +690,9 @@ def create_paper_trade(req: PaperTradeCreate):
             """INSERT INTO paper_trades
                (symbol, direction, option_symbol, instrument_key, strike, expiry, moneyness, qty,
                 buy_price, current_price, status, opened_at, exit_mode, morning_boost, target_price,
-                stop_loss, remaining_qty, partial_booked, realized_pnl, boost_applied, exit_reason)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0.0, ?, ?)""",
+                stop_loss, remaining_qty, partial_booked, realized_pnl, boost_applied, exit_reason,
+                spot_stop_loss)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0.0, ?, ?, ?)""",
             (
                 req.symbol,
                 req.direction.upper(),
@@ -710,6 +713,7 @@ def create_paper_trade(req: PaperTradeCreate):
                 float(qty),
                 1 if boost else 0,
                 exit_reason,
+                round(float(req.spot_stop_loss or 0.0), 2),
             ),
         )
         conn.commit()
@@ -829,6 +833,21 @@ def list_paper_trades():
             ema9_stop = row.get("ema9_stop")
 
             if ltp is not None:
+                spot_sl = float(row.get("spot_stop_loss") or 0.0)
+                spot_sl_hit = False
+                if spot_sl > 0:
+                    spot_ikey = get_instrument_key(row["symbol"])
+                    spot_ltp = _fetch_option_ltp(spot_ikey) if spot_ikey else None
+                    if spot_ltp is not None:
+                        if str(row.get("direction", "")).upper() == "LONG":
+                            spot_sl_hit = spot_ltp <= spot_sl
+                        else:
+                            spot_sl_hit = spot_ltp >= spot_sl
+                else:
+                    spot_sl_hit = bool(sl_p > 0 and curr <= sl_p)
+
+                sl_label = "Spot SL Hit" if spot_sl > 0 else "SL Hit"
+
                 if exit_mode == "PARTIAL_EMA9":
                     if not partial_booked:
                         if target_p > 0 and curr >= target_p:
@@ -840,11 +859,11 @@ def list_paper_trades():
                             ema9 = _fetch_option_ema9(row["instrument_key"])
                             ema9_stop = round(max(buy, ema9), 2) if ema9 is not None else buy
                             exit_reason = "50% Target Booked · Trailing 9-EMA"
-                        elif sl_p > 0 and curr <= sl_p:
+                        elif spot_sl_hit:
                             realized_so_far += (curr - buy) * rem_qty
                             rem_qty = 0.0
                             closed_now = True
-                            exit_reason = "SL Hit"
+                            exit_reason = sl_label
                     else:
                         ema9 = _fetch_option_ema9(row["instrument_key"])
                         if ema9 is not None:
@@ -861,11 +880,11 @@ def list_paper_trades():
                         rem_qty = 0.0
                         closed_now = True
                         exit_reason = "Target Hit"
-                    elif sl_p > 0 and curr <= sl_p:
+                    elif spot_sl_hit:
                         realized_so_far += (curr - buy) * rem_qty
                         rem_qty = 0.0
                         closed_now = True
-                        exit_reason = "SL Hit"
+                        exit_reason = sl_label
 
                 with _paper_conn() as conn:
                     if closed_now:
